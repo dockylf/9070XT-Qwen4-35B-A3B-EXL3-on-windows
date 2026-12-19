@@ -210,6 +210,10 @@ void Qwen4DecodeEngine::free_all() {
         if (p) (void)hipFree(p);
     }
     owned_gpu_ptrs_.clear();
+    for (void* p : owned_host_ptrs_) {
+        if (p) (void)hipHostFree(p);
+    }
+    owned_host_ptrs_.clear();
     layers_.clear();
     d_dn_states_.clear();
     d_conv_states_.clear();
@@ -612,13 +616,34 @@ void Qwen4DecodeEngine::allocate_runtime_buffers() {
     kv_page_bytes_per_layer_ = groups_per_page * sizeof(Int4Group32);
     const size_t kv_groups = static_cast<size_t>(max_kv_pages_) * groups_per_page;
 
-    d_mtp_k_pages_ = gpu_alloc<Int4Group32>(kv_groups);
-    d_mtp_v_pages_ = gpu_alloc<Int4Group32>(kv_groups);
+    // KVMem-style host tier: optionally back the KV page arrays with pinned host
+    // memory (device-accessible zero-copy) instead of VRAM.
+    const bool kvmem_host_kv = cfg_.kvmem_host_kv;
+    if (kvmem_host_kv) {
+        const size_t kv_host_bytes = kv_groups * sizeof(Int4Group32) * 2 *
+                                     static_cast<size_t>(cfg_.num_layers / cfg_.full_attention_interval + 1);
+        std::printf("[KVMEM] host-KV mode: %zu full-attn layers + MTP -> %.1f MiB pinned host KV (VRAM freed)\n",
+                    static_cast<size_t>(cfg_.num_layers / cfg_.full_attention_interval),
+                    kv_host_bytes / (1024.0 * 1024.0));
+    }
+    auto alloc_kv_groups = [&](size_t groups) -> Int4Group32* {
+        if (kvmem_host_kv) {
+            void* p = nullptr;
+            HIP_CHECK(hipHostMalloc(&p, groups * sizeof(Int4Group32), hipHostMallocDefault));
+            owned_host_ptrs_.push_back(p);
+            std::memset(p, 0x77, groups * sizeof(Int4Group32));
+            return static_cast<Int4Group32*>(p);
+        }
+        Int4Group32* p = gpu_alloc<Int4Group32>(groups);
+        HIP_CHECK(hipMemset(p, 0x77, groups * sizeof(Int4Group32)));
+        return p;
+    };
+
+    d_mtp_k_pages_ = alloc_kv_groups(kv_groups);
+    d_mtp_v_pages_ = alloc_kv_groups(kv_groups);
     d_mtp_idx_k_cache_ = gpu_alloc<Int8Vec128>(max_compressed_blocks_);
     d_mtp_idx_k_tail_  = reinterpret_cast<QsaIndexerTailState*>(d_recurrent_slab_ + mtp_idx_tail_off);
     d_last_hidden_streams_ = reinterpret_cast<__half*>(d_recurrent_slab_ + last_hid_off);
-    HIP_CHECK(hipMemset(d_mtp_k_pages_, 0x77, kv_groups * sizeof(Int4Group32)));
-    HIP_CHECK(hipMemset(d_mtp_v_pages_, 0x77, kv_groups * sizeof(Int4Group32)));
     HIP_CHECK(hipMemset(d_mtp_idx_k_cache_, 0, static_cast<size_t>(max_compressed_blocks_) * sizeof(Int8Vec128)));
 
     std::vector<Int4Group32*> full_k_list;
@@ -627,12 +652,10 @@ void Qwen4DecodeEngine::allocate_runtime_buffers() {
     for (int l = 0; l < cfg_.num_layers; ++l) {
         bool is_full = ((l + 1) % cfg_.full_attention_interval == 0);
         if (is_full) {
-            d_k_pages_[l] = gpu_alloc<Int4Group32>(kv_groups);
-            d_v_pages_[l] = gpu_alloc<Int4Group32>(kv_groups);
+            d_k_pages_[l] = alloc_kv_groups(kv_groups);
+            d_v_pages_[l] = alloc_kv_groups(kv_groups);
             d_idx_k_caches_[l] = gpu_alloc<Int8Vec128>(max_compressed_blocks_);
             d_idx_k_tails_[l]  = reinterpret_cast<QsaIndexerTailState*>(d_recurrent_slab_ + idx_tail_offs[l]);
-            HIP_CHECK(hipMemset(d_k_pages_[l], 0x77, kv_groups * sizeof(Int4Group32)));
-            HIP_CHECK(hipMemset(d_v_pages_[l], 0x77, kv_groups * sizeof(Int4Group32)));
             HIP_CHECK(hipMemset(d_idx_k_caches_[l], 0,
                                 static_cast<size_t>(max_compressed_blocks_) * sizeof(Int8Vec128)));
             full_k_list.push_back(d_k_pages_[l]);

@@ -45,6 +45,13 @@ struct Qwen4ModelConfig {
     PrefixCacheConfig prefix_cache;
     bool enable_mtp_shortlist = true;
     int max_decode_batch = 1;         // 1 keeps the single-request memory footprint
+    // KVMem-style host tier: place the full-attention INT4 KV page arrays (K/V for
+    // every full-attention layer + MTP layer) in pinned host RAM (hipHostMalloc,
+    // device-accessible zero-copy) instead of VRAM. The QSA sparse attention only
+    // reads the top-512 selected compressed blocks per token (~128 of 16-token
+    // pages), so the PCIe read volume is small while ~1.9 GiB of VRAM is freed at
+    // 320K context. QSA indexer caches / recurrent states stay in VRAM.
+    bool kvmem_host_kv = false;
 };
 
 struct LinearAttnWeightsGpu {
@@ -555,6 +562,7 @@ private:
     MoePrefillScratch moe_prefill_scratch_{};
 
     std::vector<void*> owned_gpu_ptrs_;
+    std::vector<void*> owned_host_ptrs_;   // pinned host KV pages (kvmem_host_kv mode)
     template <typename T>
     T* gpu_alloc(size_t count) {
         T* p = nullptr;

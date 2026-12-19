@@ -96,6 +96,7 @@ int main(int argc, char** argv) {
     std::string effort = "high";
     size_t prefix_cache_slots = 32;
     std::string model_dir;
+    bool kvmem_host_kv = false;
     bool explicit_model_name = false;
     std::vector<ModelSpec> extra_models;
 
@@ -142,6 +143,7 @@ int main(int argc, char** argv) {
         else if (arg == "--no-hip-graph") srv_cfg.use_hip_graph = false;
         else if (arg == "--no-batched-prefill") srv_cfg.use_batched_prefill = false;
         else if (arg == "--no-speculative") srv_cfg.use_speculative_decode = false;
+        else if (arg == "--kvmem") kvmem_host_kv = true;
         else if (arg == "--benchmark") benchmark_only = true;
         else if (arg == "--multimodal-benchmark") multimodal_bench = true;
         else if (arg == "--eval") run_eval = true;
@@ -154,7 +156,11 @@ int main(int argc, char** argv) {
     }
 
     BpeTokenizer tokenizer;
+    if (const char* km = std::getenv("QWEN4_KVMEM"); km && *km && std::atoi(km) != 0) {
+        kvmem_host_kv = true;
+    }
     Qwen4ModelConfig cfg;
+    cfg.kvmem_host_kv = kvmem_host_kv;
     cfg.max_seq_len = ctx_len;
     cfg.max_decode_batch = decode_batch;
     cfg.enable_mtp_shortlist = srv_cfg.use_speculative_decode;
