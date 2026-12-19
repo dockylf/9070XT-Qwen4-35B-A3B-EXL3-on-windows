@@ -50,3 +50,35 @@ With +1.93 GiB of VRAM freed, the **3.0 bpw checkpoint (13.90 GiB weights,
   generation ring — everything is reachable in host RAM by construction.
 - Pinned host KV is big: ~2 GiB @ 320K, ~6.3 GiB @ 1M. No SSD tier.
 - `--continuous-batch` with `--kvmem` untested.
+
+## INT8 KV option (`--kv-int8`)
+
+The QSA KV groups are 32-element groups; `--kv-int8` (or `QWEN4_KV_INT8=1`)
+switches the group storage type at runtime:
+
+| | Int4Group32 (default) | Int8Group32 (`--kv-int8`) |
+| --- | --- | --- |
+| bytes / 32 elems | 18 B (`u16 scale` + 16 nibbles, bias +8) | 36 B (`u16 scale` + `u16 pad` + 32× int8) |
+| bytes / 256-dim head | 144 B | 288 B (16 B aligned) |
+| quant | `scale = max_abs/7`, `[-7..7]+8` | `scale = max_abs/127`, `[-127..127]` |
+| dequant | fp16 mantissa trick | `unpack_i8` (fp16 mantissa trick), scaled |
+
+Implementation: the 6 KV-touching kernels are templated on the group type
+(`kv_cache_append`, `prep_qkv_append_fused`, `gqa8` sparse decode, generic
+sparse split, `wmma` prefill, `gqa8` prefill); the C++ wrappers take `void*`
+KV page pointers + `bool kv_i8` and dispatch `Int4Group32` / `Int8Group32`.
+The indexer caches stay `Int8Vec128` (already FP8-ish) and are untouched.
+
+Cost (9070 XT 16 GB, 2.5 bpw, 320K ctx, `--no-vision`):
+
+| | int4 | int4 `--kvmem` | int8 `--kvmem` |
+| --- | ---: | ---: | ---: |
+| M=1 decode (`--benchmark`) | 6.44 ms (155.3 tok/s) | 6.82 ms (146.7) | 7.19 ms (139.1) |
+| effective @80% accept | 1677.7 tok/s | 1557.0 tok/s | 1416.0 tok/s |
+| `--eval` live decode (5 tasks) | 350.1 tok/s | 363.0 tok/s | 363.8 tok/s |
+| host KV (pinned) | — | 1980 MiB | 3960 MiB |
+| free VRAM after load | 1.58 GiB | 3.51 GiB | 3.51 GiB |
+
+`--eval` 5/5 correct with int8 KV; default int4 path unchanged (regression
+check 6.46 ms). INT8 doubles KV bytes: without `--kvmem` it fits only to
+~170K ctx in 16 GB VRAM — use `--kvmem` for 320K/1M.

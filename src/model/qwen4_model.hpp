@@ -52,6 +52,10 @@ struct Qwen4ModelConfig {
     // pages), so the PCIe read volume is small while ~1.9 GiB of VRAM is freed at
     // 320K context. QSA indexer caches / recurrent states stay in VRAM.
     bool kvmem_host_kv = false;
+    // INT8 KV mode: group-32 symmetric INT8 (Int8Group32, 36 B / 32 elems) for
+    // every full-attention layer + MTP instead of INT4 (Int4Group32, 18 B).
+    // 2x KV bytes (host pinned with --kvmem), removes the 4-bit KV quant error.
+    bool kv_int8 = false;
 };
 
 struct LinearAttnWeightsGpu {
@@ -363,7 +367,7 @@ private:
     void run_layer_devpos(int l, hipStream_t stream);
     void run_layer_batch(const LayerWeightsGpu& lw, int l, int pos, int M,
                          float* dn_state, __half* conv_state,
-                         Int4Group32* k_pages, Int4Group32* v_pages,
+                         void* k_pages, void* v_pages,
                          Int8Vec128* idx_k_cache, QsaIndexerTailState* idx_k_tail,
                          hipStream_t stream, bool use_devpos = false,
                          bool per_tok_qsa = false, bool independent = false);
@@ -457,8 +461,8 @@ private:
     const __half* mtp_fc_hid_ = nullptr;
     Exl3LinearGpu mtp_fc_emb_exl3_{};
     Exl3LinearGpu mtp_fc_hid_exl3_{};
-    Int4Group32* d_mtp_k_pages_ = nullptr;
-    Int4Group32* d_mtp_v_pages_ = nullptr;
+    void* d_mtp_k_pages_ = nullptr;
+    void* d_mtp_v_pages_ = nullptr;
     Int8Vec128* d_mtp_idx_k_cache_ = nullptr;
     QsaIndexerTailState* d_mtp_idx_k_tail_ = nullptr;
     __half* d_last_hidden_streams_ = nullptr;          // [4 * D] packed inside d_recurrent_slab_
@@ -545,8 +549,8 @@ private:
     std::vector<__half*> d_conv_states_;
 
     // Per-layer INT4 Paged KV caches + QSA compressed indexer caches (10 full-attention layers)
-    std::vector<Int4Group32*> d_k_pages_;
-    std::vector<Int4Group32*> d_v_pages_;
+    std::vector<void*> d_k_pages_;
+    std::vector<void*> d_v_pages_;
     std::vector<Int8Vec128*> d_idx_k_caches_;
     std::vector<QsaIndexerTailState*> d_idx_k_tails_;
     int max_kv_pages_ = 0;

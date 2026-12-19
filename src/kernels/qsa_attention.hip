@@ -100,32 +100,47 @@ __device__ __forceinline__ uint32_t float_to_ordered_u32(float f) {
 }
 
 // Quantize one 32-element group using a single Wave32 (1 elem/lane).
+// Group type selects INT4 (18 B, [-7..7] biased +8, nibble packed) or
+// INT8 (36 B, [-127..127], one byte per lane).
+template <typename Grp>
 __device__ __forceinline__ void quantize_group32_wave32(
-    float val, int lane, Int4Group32* dst)
+    float val, int lane, Grp* dst)
 {
     float amax = warp_max(fabsf(val));
-    float scale = (amax > 1e-8f) ? (amax / 7.0f) : 1.0f;
-    float inv_scale = (amax > 1e-8f) ? (7.0f / amax) : 0.0f;
-    int q = __float2int_rn(val * inv_scale);
-    q = max(-7, min(7, q)) + 8;  // bias to [1..15]
+    if constexpr (sizeof(Grp) == sizeof(Int4Group32)) {
+        float scale = (amax > 1e-8f) ? (amax / 7.0f) : 1.0f;
+        float inv_scale = (amax > 1e-8f) ? (7.0f / amax) : 0.0f;
+        int q = __float2int_rn(val * inv_scale);
+        q = max(-7, min(7, q)) + 8;  // bias to [1..15]
 
-    // Pack pairs of lanes (2*i, 2*i+1) into uint8_t
-    int partner = __shfl_xor(q, 1, 32);
-    if ((lane & 1) == 0) {
-        dst->q[lane >> 1] = static_cast<uint8_t>((q & 0xF) | ((partner & 0xF) << 4));
-    }
-    if (lane == 0) {
-        dst->scale = __float2half_rn(scale);
+        // Pack pairs of lanes (2*i, 2*i+1) into uint8_t
+        int partner = __shfl_xor(q, 1, 32);
+        if ((lane & 1) == 0) {
+            dst->q[lane >> 1] = static_cast<uint8_t>((q & 0xF) | ((partner & 0xF) << 4));
+        }
+        if (lane == 0) {
+            dst->scale = __float2half_rn(scale);
+        }
+    } else {
+        float scale = (amax > 1e-8f) ? (amax / 127.0f) : 1.0f;
+        float inv_scale = (amax > 1e-8f) ? (127.0f / amax) : 0.0f;
+        int q = __float2int_rn(val * inv_scale);
+        q = max(-127, min(127, q));
+        dst->q[lane] = static_cast<int8_t>(q);
+        if (lane == 0) {
+            dst->scale = __float2half_rn(scale);
+        }
     }
 }
 
+template <typename Grp>
 __global__ __launch_bounds__(256)
 void kv_cache_append_int4_batch_kernel(
     const __half* __restrict__ k_batch,
     const __half* __restrict__ v_batch,
     const int32_t* __restrict__ page_table,
-    Int4Group32* __restrict__ k_pages,
-    Int4Group32* __restrict__ v_pages,
+    Grp* __restrict__ k_pages,
+    Grp* __restrict__ v_pages,
     int start_pos,
     const QsaStepMeta* __restrict__ step_meta,
     int num_kv_heads,
@@ -1282,15 +1297,53 @@ __device__ __forceinline__ void dequant_int4_vec256_from_u16(
         unpack2(packed >> 24));
 }
 
-__device__ __forceinline__ void load_dequant_int4_vec256_wave32(
-    const Int4Group32* __restrict__ vec_ptr,
-    int lane,
-    uint4* __restrict__ dst_lds_u4)
+// INT8 group dequant: q[32] signed int8 -> 8 FP16 per lane via the exact
+// binary16 mantissa trick (unpack_i8), scaled by the per-group half scale.
+__device__ __forceinline__ void dequant_int8_vec256_from_u32(
+    uint16_t scale_bits, uint32_t w0, uint32_t w1, int lane, uint4* __restrict__ dst_lds_u4)
+{
+    const __half scale_h = *reinterpret_cast<const __half*>(&scale_bits);
+    const __half2 s2 = __half2half2(scale_h);
+    __half2 a, b, c, d;
+    unpack_i8(w0, a, b);
+    unpack_i8(w1, c, d);
+    a = __hmul2(a, s2); b = __hmul2(b, s2); c = __hmul2(c, s2); d = __hmul2(d, s2);
+    dst_lds_u4[lane] = make_uint4(
+        *reinterpret_cast<const uint32_t*>(&a),
+        *reinterpret_cast<const uint32_t*>(&b),
+        *reinterpret_cast<const uint32_t*>(&c),
+        *reinterpret_cast<const uint32_t*>(&d));
+}
+
+template <typename Grp>
+__device__ __forceinline__ void load_dequant_vec256_wave32(
+    const Grp* __restrict__ vec_ptr, int lane, uint4* __restrict__ dst_lds_u4)
 {
     const int g = lane >> 2;
     const int sub = lane & 3;
-    const uint16_t* gp = reinterpret_cast<const uint16_t*>(vec_ptr + g);
-    dequant_int4_vec256_from_u16(gp[0], gp[1 + (sub << 1)], gp[2 + (sub << 1)], lane, dst_lds_u4);
+    if constexpr (sizeof(Grp) == sizeof(Int4Group32)) {
+        const uint16_t* gp = reinterpret_cast<const uint16_t*>(vec_ptr + g);
+        dequant_int4_vec256_from_u16(gp[0], gp[1 + (sub << 1)], gp[2 + (sub << 1)], lane, dst_lds_u4);
+    } else {
+        // Int8Group32: [scale u16 | pad u16 | q[32]] -> p[0]=scale+pad, p[1..8]=q bytes
+        const uint32_t* gp = reinterpret_cast<const uint32_t*>(vec_ptr + g);
+        dequant_int8_vec256_from_u32(static_cast<uint16_t>(gp[0] & 0xFFFFu),
+                                     gp[1 + (sub << 1)], gp[2 + (sub << 1)], lane, dst_lds_u4);
+    }
+}
+
+// Raw triple (scale, a, b) -> 256-dim FP16 vector. INT4: (u16 scale, u16 lo, u16 hi);
+// INT8: (u16 scale, u32 w0, u32 w1).
+template <typename Grp>
+__device__ __forceinline__ void dequant_vec256_from_raw(
+    uint32_t sc, uint32_t a, uint32_t b, int lane, uint4* __restrict__ dst_lds_u4)
+{
+    if constexpr (sizeof(Grp) == sizeof(Int4Group32)) {
+        dequant_int4_vec256_from_u16(static_cast<uint16_t>(sc), static_cast<uint16_t>(a),
+                                     static_cast<uint16_t>(b), lane, dst_lds_u4);
+    } else {
+        dequant_int8_vec256_from_u32(static_cast<uint16_t>(sc), a, b, lane, dst_lds_u4);
+    }
 }
 
 __device__ __forceinline__ void warp_sum4(float& d0, float& d1, float& d2, float& d3) {
@@ -1453,13 +1506,14 @@ void qsa_union_selected_blocks_kernel(
 }
 
 // ============================================================================
-template <int M_BATCH, int PAGE_TOKENS_STATIC, bool PER_TOK_Z = false, bool UNION_MASK = false>
+template <int M_BATCH, int PAGE_TOKENS_STATIC, bool PER_TOK_Z = false, bool UNION_MASK = false,
+          typename Grp = Int4Group32>
 __global__ __launch_bounds__(512)
 void qsa_sparse_flash_split_gqa8_kernel(
     const __half* __restrict__ q_batch,           // [M, num_q_heads, 256]
     const int32_t* __restrict__ page_table,
-    const Int4Group32* __restrict__ k_pages,
-    const Int4Group32* __restrict__ v_pages,
+    const Grp* __restrict__ k_pages,
+    const Grp* __restrict__ v_pages,
     const int32_t* __restrict__ selected_blocks,
     int num_selected,
     int start_seq_len,
@@ -1553,7 +1607,7 @@ void qsa_sparse_flash_split_gqa8_kernel(
     const int sub_lane = lane & 3;
 
     auto issue_raw_load = [&](int bi_idx, int& out_tok_start, int& out_valid_any, uint32_t& out_tok_mask,
-                              uint16_t& out_sc, uint16_t& out_lo, uint16_t& out_hi) {
+                              uint32_t& out_sc, uint32_t& out_lo, uint32_t& out_hi) {
         if (bi_idx >= b_end) {
             out_tok_start = max_seq_len;
             out_valid_any = 0;
@@ -1596,11 +1650,18 @@ void qsa_sparse_flash_split_gqa8_kernel(
             }
             const size_t base_g =
                 ((static_cast<size_t>(ppage) * page_tokens + poff) * num_kv_heads + hkv) << 3;
-            const Int4Group32* src_ptr = is_v_loader ? (v_pages + base_g) : (k_pages + base_g);
-            const uint16_t* gp = reinterpret_cast<const uint16_t*>(src_ptr + g_lane);
-            out_sc = gp[0];
-            out_lo = gp[1 + (sub_lane << 1)];
-            out_hi = gp[2 + (sub_lane << 1)];
+            const Grp* src_ptr = is_v_loader ? (v_pages + base_g) : (k_pages + base_g);
+            if constexpr (sizeof(Grp) == sizeof(Int4Group32)) {
+                const uint16_t* gp = reinterpret_cast<const uint16_t*>(src_ptr + g_lane);
+                out_sc = gp[0];
+                out_lo = gp[1 + (sub_lane << 1)];
+                out_hi = gp[2 + (sub_lane << 1)];
+            } else {
+                const uint32_t* gp = reinterpret_cast<const uint32_t*>(src_ptr + g_lane);
+                out_sc = gp[0] & 0xFFFFu;
+                out_lo = gp[1 + (sub_lane << 1)];
+                out_hi = gp[2 + (sub_lane << 1)];
+            }
         } else {
             out_sc = 0u; out_lo = 0u; out_hi = 0u;
         }
@@ -1610,11 +1671,11 @@ void qsa_sparse_flash_split_gqa8_kernel(
         // Prologue: load & dequant iteration 0 into buf 0
         int cur_tok_start = 0, cur_valid_any = 0;
         uint32_t cur_tok_mask = 0u;
-        uint16_t cur_sc = 0u, cur_lo = 0u, cur_hi = 0u;
+        uint32_t cur_sc = 0u, cur_lo = 0u, cur_hi = 0u;
         issue_raw_load(b_begin + sub_id, cur_tok_start, cur_valid_any, cur_tok_mask, cur_sc, cur_lo, cur_hi);
         if (load_t < cur_valid_any) {
             uint4* dst_lds = is_v_loader ? smem.kv.v[sub_id][0][load_t] : smem.kv.k[sub_id][0][load_t];
-            dequant_int4_vec256_from_u16(cur_sc, cur_lo, cur_hi, lane, dst_lds);
+            dequant_vec256_from_raw<Grp>(cur_sc, cur_lo, cur_hi, lane, dst_lds);
         }
         qsa_lds_barrier();
 
@@ -1624,7 +1685,7 @@ void qsa_sparse_flash_split_gqa8_kernel(
             // Software prefetch: issue global loads for it + 1 BEFORE computing it!
             int nxt_tok_start = 0, nxt_valid_any = 0;
             uint32_t nxt_tok_mask = 0u;
-            uint16_t nxt_sc = 0u, nxt_lo = 0u, nxt_hi = 0u;
+            uint32_t nxt_sc = 0u, nxt_lo = 0u, nxt_hi = 0u;
             const bool has_next = (it + 1 < n_iters);
             if (has_next) {
                 const int nxt_bi = b_begin + ((it + 1) << 1) + sub_id;
@@ -1788,7 +1849,7 @@ void qsa_sparse_flash_split_gqa8_kernel(
                 if (load_t < nxt_valid_any) {
                     uint4* dst_lds = is_v_loader ? smem.kv.v[sub_id][buf ^ 1][load_t]
                                                  : smem.kv.k[sub_id][buf ^ 1][load_t];
-                    dequant_int4_vec256_from_u16(nxt_sc, nxt_lo, nxt_hi, lane, dst_lds);
+                    dequant_vec256_from_raw<Grp>(nxt_sc, nxt_lo, nxt_hi, lane, dst_lds);
                 }
                 cur_tok_start = nxt_tok_start;
                 cur_valid_any = nxt_valid_any;
@@ -1848,12 +1909,13 @@ void qsa_sparse_flash_split_gqa8_kernel(
 }
 
 // Generic fallback Split-K kernel for arbitrary GQA ratio / compress_ratio / M > 4.
+template <typename Grp>
 __global__ __launch_bounds__(32)
 void qsa_sparse_flash_split_generic_kernel(
     const __half* __restrict__ q_batch,
     const int32_t* __restrict__ page_table,
-    const Int4Group32* __restrict__ k_pages,
-    const Int4Group32* __restrict__ v_pages,
+    const Grp* __restrict__ k_pages,
+    const Grp* __restrict__ v_pages,
     const int32_t* __restrict__ selected_blocks,
     int num_selected,
     int start_seq_len,
@@ -1909,7 +1971,7 @@ void qsa_sparse_flash_split_generic_kernel(
             const size_t base_g =
                 ((static_cast<size_t>(ppage) * page_tokens + poff) * num_kv_heads + hkv) * 8;
 
-            load_dequant_int4_vec256_wave32(k_pages + base_g, lane, s_tmp);
+            load_dequant_vec256_wave32<Grp>(k_pages + base_g, lane, s_tmp);
             const uint4 ku = s_tmp[lane];
             float dot = qsa_fdot2_h2(q0, *reinterpret_cast<const __half2*>(&ku.x), 0.0f);
             dot = qsa_fdot2_h2(q1, *reinterpret_cast<const __half2*>(&ku.y), dot);
@@ -1923,7 +1985,7 @@ void qsa_sparse_flash_split_generic_kernel(
             l_sum = fmaf(l_sum, exp_old, exp_cur);
             m_max = new_max;
 
-            load_dequant_int4_vec256_wave32(v_pages + base_g, lane, s_tmp);
+            load_dequant_vec256_wave32<Grp>(v_pages + base_g, lane, s_tmp);
             const uint4 vu = s_tmp[lane];
             const float2 vf0 = __half22float2(*reinterpret_cast<const __half2*>(&vu.x));
             const float2 vf1 = __half22float2(*reinterpret_cast<const __half2*>(&vu.y));
@@ -2038,6 +2100,7 @@ void qsa_sparse_flash_merge_kernel(
 // Fused Q+Gate Split + Centered Q/K RMSNorm + Interleaved Partial M-RoPE + INT4 KV Append
 // Grid: dim3(num_q_heads + 2 * num_kv_heads, M), Block: dim3(256) (head_dim == 256, rotary_dim == 64)
 // ============================================================================
+template <typename Grp>
 __global__ __launch_bounds__(256)
 void qsa_prep_qkv_append_fused_256_kernel(
     const __half* __restrict__ q_raw,       // [M, num_q_heads, 512]
@@ -2051,8 +2114,8 @@ void qsa_prep_qkv_append_fused_256_kernel(
     int host_start_pos,
     __half* __restrict__ q_out,             // [M, num_q_heads, 256]
     __half* __restrict__ gate_out,          // [M, num_q_heads, 256]
-    Int4Group32* __restrict__ k_pages,
-    Int4Group32* __restrict__ v_pages,
+    Grp* __restrict__ k_pages,
+    Grp* __restrict__ v_pages,
     int num_q_heads,
     int num_kv_heads,
     int page_tokens,
@@ -2304,13 +2367,14 @@ __device__ __forceinline__ float qsa_halfwarp_sum16(float v) {
     return v;
 }
 
+template <typename Grp>
 __global__ __launch_bounds__(256)
 void qsa_prefill_causal_wmma_int4_kernel(
     const __half* __restrict__ q_batch,             // [M, 16, 256]
     const __half* __restrict__ gate_batch,          // [M, 16, 256] (nullable)
     const int32_t* __restrict__ page_table,         // [max_pages]
-    const Int4Group32* __restrict__ k_pages,
-    const Int4Group32* __restrict__ v_pages,
+    const Grp* __restrict__ k_pages,
+    const Grp* __restrict__ v_pages,
     bool has_sparse_fallback,
     int block_budget,
     int start_pos,
@@ -2381,7 +2445,7 @@ void qsa_prefill_causal_wmma_int4_kernel(
                 const int ppage = page_table[lpage];
                 const size_t base_g =
                     ((static_cast<size_t>(ppage) * page_tokens + poff) * num_kv_heads + hkv) * 8;
-                load_dequant_int4_vec256_wave32(k_pages + base_g, lane, s_KV[slot]);
+                load_dequant_vec256_wave32<Grp>(k_pages + base_g, lane, s_KV[slot]);
             } else {
                 s_KV[slot][lane] = make_uint4(0u, 0u, 0u, 0u);
             }
@@ -2437,7 +2501,7 @@ void qsa_prefill_causal_wmma_int4_kernel(
                 const int ppage = page_table[lpage];
                 const size_t base_g =
                     ((static_cast<size_t>(ppage) * page_tokens + poff) * num_kv_heads + hkv) * 8;
-                load_dequant_int4_vec256_wave32(v_pages + base_g, lane, s_KV[slot]);
+                load_dequant_vec256_wave32<Grp>(v_pages + base_g, lane, s_KV[slot]);
             } else {
                 s_KV[slot][lane] = make_uint4(0u, 0u, 0u, 0u);
             }
@@ -2483,13 +2547,14 @@ void qsa_prefill_causal_wmma_int4_kernel(
 
 // Zero-scratch GQA-8 Batched Causal Prefill FlashAttention (8-token cooperative LDS KV reuse + fused sigmoid gate)
 // Grid: dim3(num_kv_heads, M), Block: dim3(256) (8 Wave32s -> 1 Wave32 per GQA Q head sharing hkv!)
+template <typename Grp>
 __global__ __launch_bounds__(256)
 void qsa_prefill_causal_gqa8_int4_kernel(
     const __half* __restrict__ q_batch,             // [M, 16, 256]
     const __half* __restrict__ gate_batch,          // [M, 16, 256] (nullable)
     const int32_t* __restrict__ page_table,         // [max_pages]
-    const Int4Group32* __restrict__ k_pages,
-    const Int4Group32* __restrict__ v_pages,
+    const Grp* __restrict__ k_pages,
+    const Grp* __restrict__ v_pages,
     const int32_t* __restrict__ selected_batch,     // [M, sel_stride] (used only when complete_m > block_budget)
     int sel_stride,
     int block_budget,
@@ -2635,8 +2700,8 @@ void qsa_prefill_causal_gqa8_int4_kernel(
                 const int ppage = page_table[lpage];
                 const size_t base_g =
                     ((static_cast<size_t>(ppage) * page_tokens + poff) * num_kv_heads + hkv) * 8;
-                load_dequant_int4_vec256_wave32(k_pages + base_g, lane, s_k[warp_id]);
-                load_dequant_int4_vec256_wave32(v_pages + base_g, lane, s_v[warp_id]);
+                load_dequant_vec256_wave32<Grp>(k_pages + base_g, lane, s_k[warp_id]);
+                load_dequant_vec256_wave32<Grp>(v_pages + base_g, lane, s_v[warp_id]);
             }
             qsa_lds_barrier();
             const int tile_n = min(8, seq_len - t_base);
@@ -2667,18 +2732,25 @@ void qsa_prefill_causal_gqa8_int4_kernel(
             }
             qsa_lds_barrier();
 
-            struct Pair { uint16_t ks, kl, kh, vs, vl, vh; };
+            struct Pair { uint32_t ks, kl, kh, vs, vl, vh; };
             auto fetch = [&](int i) {
                 const int g = offsets[i + (warp_id >> 2)] + (warp_id & 3) * num_kv_heads * 8 + (lane >> 2);
-                const auto* k = reinterpret_cast<const uint16_t*>(k_pages + g);
-                const auto* v = reinterpret_cast<const uint16_t*>(v_pages + g);
                 const int sub = (lane & 3) * 2;
-                return Pair{k[0], k[1 + sub], k[2 + sub], v[0], v[1 + sub], v[2 + sub]};
+                if constexpr (sizeof(Grp) == sizeof(Int4Group32)) {
+                    const auto* k = reinterpret_cast<const uint16_t*>(k_pages + g);
+                    const auto* v = reinterpret_cast<const uint16_t*>(v_pages + g);
+                    return Pair{k[0], k[1 + sub], k[2 + sub], v[0], v[1 + sub], v[2 + sub]};
+                } else {
+                    const auto* k = reinterpret_cast<const uint32_t*>(k_pages + g);
+                    const auto* v = reinterpret_cast<const uint32_t*>(v_pages + g);
+                    return Pair{static_cast<uint32_t>(k[0] & 0xFFFFu), k[1 + sub], k[2 + sub],
+                                static_cast<uint32_t>(v[0] & 0xFFFFu), v[1 + sub], v[2 + sub]};
+                }
             };
             Pair cur = fetch(0);
             for (; bi < 512; bi += 2) {
-                dequant_int4_vec256_from_u16(cur.ks, cur.kl, cur.kh, lane, s_k[warp_id]);
-                dequant_int4_vec256_from_u16(cur.vs, cur.vl, cur.vh, lane, s_v[warp_id]);
+                dequant_vec256_from_raw<Grp>(cur.ks, cur.kl, cur.kh, lane, s_k[warp_id]);
+                dequant_vec256_from_raw<Grp>(cur.vs, cur.vl, cur.vh, lane, s_v[warp_id]);
                 qsa_lds_barrier();
                 if (bi + 2 < 512) cur = fetch(bi + 2);
                 attend_four_lds_slots(0);
@@ -2702,8 +2774,8 @@ void qsa_prefill_causal_gqa8_int4_kernel(
                 const int ppage = page_table[lpage];
                 const size_t base_g =
                     ((static_cast<size_t>(ppage) * page_tokens + poff) * num_kv_heads + hkv) * 8;
-                load_dequant_int4_vec256_wave32(k_pages + base_g, lane, s_k[warp_id]);
-                load_dequant_int4_vec256_wave32(v_pages + base_g, lane, s_v[warp_id]);
+                load_dequant_vec256_wave32<Grp>(k_pages + base_g, lane, s_k[warp_id]);
+                load_dequant_vec256_wave32<Grp>(v_pages + base_g, lane, s_v[warp_id]);
             }
             qsa_lds_barrier();
             for (int s = 0; s < 2 && (bi + s) < num_sel; ++s) {
@@ -2750,8 +2822,8 @@ void qsa_prefill_causal_gqa8_int4_kernel(
 
 __global__ __launch_bounds__(256)
 void kv_copy_page_all_layers_kernel(
-    Int4Group32* const* __restrict__ d_k_ptrs,
-    Int4Group32* const* __restrict__ d_v_ptrs,
+    void* const* __restrict__ d_k_ptrs,
+    void* const* __restrict__ d_v_ptrs,
     Int8Vec128* const* __restrict__ d_idx_ptrs,
     int num_layers,
     int32_t src_phys,
@@ -2802,13 +2874,14 @@ void kv_cache_append_int4(
     const __half* d_k,
     const __half* d_v,
     const int32_t* d_page_table,
-    Int4Group32* d_k_pages,
-    Int4Group32* d_v_pages,
+    void* d_k_pages,
+    void* d_v_pages,
     int token_pos,
     const QsaConfig& cfg,
-    hipStream_t stream)
+    hipStream_t stream,
+    bool kv_i8)
 {
-    kv_cache_append_int4_batch(d_k, d_v, d_page_table, d_k_pages, d_v_pages, token_pos, 1, cfg, stream);
+    kv_cache_append_int4_batch(d_k, d_v, d_page_table, d_k_pages, d_v_pages, token_pos, 1, cfg, stream, kv_i8);
 }
 
 void qsa_indexer_append_k(
@@ -2868,8 +2941,8 @@ void qsa_indexer_score_and_select(
 void qsa_sparse_flash_decode_int4(
     const __half* d_q,
     const int32_t* d_page_table,
-    const Int4Group32* d_k_pages,
-    const Int4Group32* d_v_pages,
+    const void* d_k_pages,
+    const void* d_v_pages,
     const int32_t* d_selected_blocks,
     int num_selected,
     int seq_len,
@@ -2878,11 +2951,13 @@ void qsa_sparse_flash_decode_int4(
     __half* d_out,
     const QsaConfig& cfg,
     int num_splits,
-    hipStream_t stream)
+    hipStream_t stream,
+    bool kv_i8)
 {
     qsa_sparse_flash_decode_int4_batch(
         d_q, d_page_table, d_k_pages, d_v_pages, d_selected_blocks,
-        num_selected, seq_len, 1, d_split_o, d_split_ml, d_out, cfg, num_splits, stream);
+        num_selected, seq_len, 1, d_split_o, d_split_ml, d_out, cfg, num_splits, stream,
+        nullptr, 0, kv_i8);
 }
 
 namespace {
@@ -2891,28 +2966,37 @@ void launch_kv_cache_append_impl(
     const __half* d_k,
     const __half* d_v,
     const int32_t* d_page_table,
-    Int4Group32* d_k_pages,
-    Int4Group32* d_v_pages,
+    void* d_k_pages,
+    void* d_v_pages,
     int start_pos,
     const QsaStepMeta* d_meta,
     int M,
     const QsaConfig& cfg,
-    hipStream_t stream)
+    hipStream_t stream,
+    bool kv_i8)
 {
     if (M <= 0) return;
     const int total_waves = cfg.num_kv_heads * (cfg.head_dim >> 5);
     const int blocks = (total_waves + 7) >> 3;
-    kv_cache_append_int4_batch_kernel<<<dim3(blocks, M), dim3(256), 0, stream>>>(
-        d_k, d_v, d_page_table, d_k_pages, d_v_pages, start_pos, d_meta,
-        cfg.num_kv_heads, cfg.head_dim, cfg.page_tokens);
+    if (kv_i8) {
+        kv_cache_append_int4_batch_kernel<Int8Group32><<<dim3(blocks, M), dim3(256), 0, stream>>>(
+            d_k, d_v, d_page_table, static_cast<Int8Group32*>(d_k_pages),
+            static_cast<Int8Group32*>(d_v_pages), start_pos, d_meta,
+            cfg.num_kv_heads, cfg.head_dim, cfg.page_tokens);
+    } else {
+        kv_cache_append_int4_batch_kernel<Int4Group32><<<dim3(blocks, M), dim3(256), 0, stream>>>(
+            d_k, d_v, d_page_table, static_cast<Int4Group32*>(d_k_pages),
+            static_cast<Int4Group32*>(d_v_pages), start_pos, d_meta,
+            cfg.num_kv_heads, cfg.head_dim, cfg.page_tokens);
+    }
     HIP_CHECK(hipGetLastError());
 }
 
 void launch_qsa_sparse_flash_impl(
     const __half* d_q,
     const int32_t* d_page_table,
-    const Int4Group32* d_k_pages,
-    const Int4Group32* d_v_pages,
+    const void* d_k_pages,
+    const void* d_v_pages,
     const int32_t* d_selected_blocks,
     int num_selected,
     int start_seq_len,
@@ -2925,7 +3009,8 @@ void launch_qsa_sparse_flash_impl(
     int num_splits,
     hipStream_t stream,
     const __half* d_gate,
-    int sel_stride = 0)
+    int sel_stride = 0,
+    bool kv_i8 = false)
 {
     const bool use_gqa8 = (cfg.head_dim == 256) &&
                           (cfg.num_q_heads == cfg.num_kv_heads * 8) &&
@@ -2934,15 +3019,17 @@ void launch_qsa_sparse_flash_impl(
 
     if (use_gqa8) {
         const dim3 block(512);
-        auto launch_gqa8 = [&]<int PT>() {
+        auto launch_gqa8 = [&]<int PT, typename Grp>() {
+            const Grp* kp = static_cast<const Grp*>(d_k_pages);
+            const Grp* vp = static_cast<const Grp*>(d_v_pages);
             if (sel_stride > 0 && M > 1) {
                 if (cfg.indexer_block_budget <= 512) {
                     const dim3 grid_u(cfg.num_kv_heads, num_splits);
                     auto launch_union = [&]<int MB>() {
                         qsa_union_selected_blocks_kernel<MB><<<dim3(1), dim3(256), 0, stream>>>(
                             d_selected_blocks, start_seq_len, d_meta, sel_stride, cfg.indexer_block_budget);
-                        qsa_sparse_flash_split_gqa8_kernel<MB, PT, false, true><<<grid_u, block, 0, stream>>>(
-                            d_q, d_page_table, d_k_pages, d_v_pages, d_selected_blocks,
+                        qsa_sparse_flash_split_gqa8_kernel<MB, PT, false, true, Grp><<<grid_u, block, 0, stream>>>(
+                            d_q, d_page_table, kp, vp, d_selected_blocks,
                             num_selected, start_seq_len, d_meta, d_split_o, d_split_ml,
                             cfg.num_q_heads, cfg.num_kv_heads, cfg.page_tokens, num_splits,
                             sel_stride, cfg.indexer_block_budget);
@@ -2955,8 +3042,8 @@ void launch_qsa_sparse_flash_impl(
                     return;
                 }
                 const dim3 grid_z(cfg.num_kv_heads, num_splits, M);
-                qsa_sparse_flash_split_gqa8_kernel<1, PT, true><<<grid_z, block, 0, stream>>>(
-                    d_q, d_page_table, d_k_pages, d_v_pages, d_selected_blocks,
+                qsa_sparse_flash_split_gqa8_kernel<1, PT, true, false, Grp><<<grid_z, block, 0, stream>>>(
+                    d_q, d_page_table, kp, vp, d_selected_blocks,
                     num_selected, start_seq_len, d_meta, d_split_o, d_split_ml,
                     cfg.num_q_heads, cfg.num_kv_heads, cfg.page_tokens, num_splits,
                     sel_stride, cfg.indexer_block_budget);
@@ -2965,39 +3052,49 @@ void launch_qsa_sparse_flash_impl(
             const dim3 grid(cfg.num_kv_heads, num_splits);
             switch (M) {
                 case 1:
-                    qsa_sparse_flash_split_gqa8_kernel<1, PT><<<grid, block, 0, stream>>>(
-                        d_q, d_page_table, d_k_pages, d_v_pages, d_selected_blocks,
+                    qsa_sparse_flash_split_gqa8_kernel<1, PT, false, false, Grp><<<grid, block, 0, stream>>>(
+                        d_q, d_page_table, kp, vp, d_selected_blocks,
                         num_selected, start_seq_len, d_meta, d_split_o, d_split_ml,
                         cfg.num_q_heads, cfg.num_kv_heads, cfg.page_tokens, num_splits);
                     break;
                 case 2:
-                    qsa_sparse_flash_split_gqa8_kernel<2, PT><<<grid, block, 0, stream>>>(
-                        d_q, d_page_table, d_k_pages, d_v_pages, d_selected_blocks,
+                    qsa_sparse_flash_split_gqa8_kernel<2, PT, false, false, Grp><<<grid, block, 0, stream>>>(
+                        d_q, d_page_table, kp, vp, d_selected_blocks,
                         num_selected, start_seq_len, d_meta, d_split_o, d_split_ml,
                         cfg.num_q_heads, cfg.num_kv_heads, cfg.page_tokens, num_splits);
                     break;
                 case 3:
-                    qsa_sparse_flash_split_gqa8_kernel<3, PT><<<grid, block, 0, stream>>>(
-                        d_q, d_page_table, d_k_pages, d_v_pages, d_selected_blocks,
+                    qsa_sparse_flash_split_gqa8_kernel<3, PT, false, false, Grp><<<grid, block, 0, stream>>>(
+                        d_q, d_page_table, kp, vp, d_selected_blocks,
                         num_selected, start_seq_len, d_meta, d_split_o, d_split_ml,
                         cfg.num_q_heads, cfg.num_kv_heads, cfg.page_tokens, num_splits);
                     break;
                 case 4:
-                    qsa_sparse_flash_split_gqa8_kernel<4, PT><<<grid, block, 0, stream>>>(
-                        d_q, d_page_table, d_k_pages, d_v_pages, d_selected_blocks,
+                    qsa_sparse_flash_split_gqa8_kernel<4, PT, false, false, Grp><<<grid, block, 0, stream>>>(
+                        d_q, d_page_table, kp, vp, d_selected_blocks,
                         num_selected, start_seq_len, d_meta, d_split_o, d_split_ml,
                         cfg.num_q_heads, cfg.num_kv_heads, cfg.page_tokens, num_splits);
                     break;
             }
         };
         if (cfg.page_tokens == 16) {
-            launch_gqa8.template operator()<16>();
+            if (kv_i8) launch_gqa8.template operator()<16, Int8Group32>();
+            else       launch_gqa8.template operator()<16, Int4Group32>();
         } else {
-            launch_gqa8.template operator()<0>();
+            if (kv_i8) launch_gqa8.template operator()<0, Int8Group32>();
+            else       launch_gqa8.template operator()<0, Int4Group32>();
         }
+    } else if (kv_i8) {
+        qsa_sparse_flash_split_generic_kernel<Int8Group32><<<dim3(cfg.num_q_heads, num_splits, M), dim3(32), 0, stream>>>(
+            d_q, d_page_table, static_cast<const Int8Group32*>(d_k_pages),
+            static_cast<const Int8Group32*>(d_v_pages), d_selected_blocks,
+            num_selected, start_seq_len, d_meta, d_split_o, d_split_ml,
+            cfg.num_q_heads, cfg.num_kv_heads, cfg.page_tokens,
+            cfg.indexer_compress_ratio, num_splits);
     } else {
-        qsa_sparse_flash_split_generic_kernel<<<dim3(cfg.num_q_heads, num_splits, M), dim3(32), 0, stream>>>(
-            d_q, d_page_table, d_k_pages, d_v_pages, d_selected_blocks,
+        qsa_sparse_flash_split_generic_kernel<Int4Group32><<<dim3(cfg.num_q_heads, num_splits, M), dim3(32), 0, stream>>>(
+            d_q, d_page_table, static_cast<const Int4Group32*>(d_k_pages),
+            static_cast<const Int4Group32*>(d_v_pages), d_selected_blocks,
             num_selected, start_seq_len, d_meta, d_split_o, d_split_ml,
             cfg.num_q_heads, cfg.num_kv_heads, cfg.page_tokens,
             cfg.indexer_compress_ratio, num_splits);
@@ -3014,37 +3111,39 @@ void kv_cache_append_int4_batch(
     const __half* d_k,
     const __half* d_v,
     const int32_t* d_page_table,
-    Int4Group32* d_k_pages,
-    Int4Group32* d_v_pages,
+    void* d_k_pages,
+    void* d_v_pages,
     int start_pos,
     int M,
     const QsaConfig& cfg,
-    hipStream_t stream)
+    hipStream_t stream,
+    bool kv_i8)
 {
     launch_kv_cache_append_impl(d_k, d_v, d_page_table, d_k_pages, d_v_pages,
-                                start_pos, nullptr, M, cfg, stream);
+                                start_pos, nullptr, M, cfg, stream, kv_i8);
 }
 
 void kv_cache_append_int4_batch_devpos(
     const __half* d_k,
     const __half* d_v,
     const int32_t* d_page_table,
-    Int4Group32* d_k_pages,
-    Int4Group32* d_v_pages,
+    void* d_k_pages,
+    void* d_v_pages,
     const QsaStepMeta* d_meta,
     int M,
     const QsaConfig& cfg,
-    hipStream_t stream)
+    hipStream_t stream,
+    bool kv_i8)
 {
     launch_kv_cache_append_impl(d_k, d_v, d_page_table, d_k_pages, d_v_pages,
-                                0, d_meta, M, cfg, stream);
+                                0, d_meta, M, cfg, stream, kv_i8);
 }
 
 void qsa_sparse_flash_decode_int4_batch(
     const __half* d_q,
     const int32_t* d_page_table,
-    const Int4Group32* d_k_pages,
-    const Int4Group32* d_v_pages,
+    const void* d_k_pages,
+    const void* d_v_pages,
     const int32_t* d_selected_blocks,
     int num_selected,
     int start_seq_len,
@@ -3056,18 +3155,19 @@ void qsa_sparse_flash_decode_int4_batch(
     int num_splits,
     hipStream_t stream,
     const __half* d_gate,
-    int sel_stride)
+    int sel_stride,
+    bool kv_i8)
 {
     launch_qsa_sparse_flash_impl(d_q, d_page_table, d_k_pages, d_v_pages, d_selected_blocks,
                                  num_selected, start_seq_len, nullptr, M, d_split_o, d_split_ml,
-                                 d_out, cfg, num_splits, stream, d_gate, sel_stride);
+                                 d_out, cfg, num_splits, stream, d_gate, sel_stride, kv_i8);
 }
 
 void qsa_sparse_flash_decode_int4_batch_devpos(
     const __half* d_q,
     const int32_t* d_page_table,
-    const Int4Group32* d_k_pages,
-    const Int4Group32* d_v_pages,
+    const void* d_k_pages,
+    const void* d_v_pages,
     const int32_t* d_selected_blocks,
     const QsaStepMeta* d_meta,
     int M,
@@ -3078,11 +3178,12 @@ void qsa_sparse_flash_decode_int4_batch_devpos(
     int num_splits,
     hipStream_t stream,
     const __half* d_gate,
-    int sel_stride)
+    int sel_stride,
+    bool kv_i8)
 {
     launch_qsa_sparse_flash_impl(d_q, d_page_table, d_k_pages, d_v_pages, d_selected_blocks,
                                  0, 0, d_meta, M, d_split_o, d_split_ml,
-                                 d_out, cfg, num_splits, stream, d_gate, sel_stride);
+                                 d_out, cfg, num_splits, stream, d_gate, sel_stride, kv_i8);
 }
 
 void qsa_prep_qkv_append_fused_fp16(
@@ -3098,20 +3199,30 @@ void qsa_prep_qkv_append_fused_fp16(
     int M,
     __half* d_q_out,
     __half* d_gate_out,
-    Int4Group32* d_k_pages,
-    Int4Group32* d_v_pages,
+    void* d_k_pages,
+    void* d_v_pages,
     const QsaConfig& cfg,
     float eps,
     float rope_theta,
-    hipStream_t stream)
+    hipStream_t stream,
+    bool kv_i8)
 {
     if (M <= 0) return;
     dim3 grid(cfg.num_q_heads + 2 * cfg.num_kv_heads, M);
     dim3 block(256);
-    qsa_prep_qkv_append_fused_256_kernel<<<grid, block, 0, stream>>>(
-        d_q_raw, d_k_in, d_v_in, d_q_norm_w, d_k_norm_w, d_pos_ids, d_page_table,
-        d_meta, host_start_pos, d_q_out, d_gate_out, d_k_pages, d_v_pages,
-        cfg.num_q_heads, cfg.num_kv_heads, cfg.page_tokens, eps, rope_theta);
+    if (kv_i8) {
+        qsa_prep_qkv_append_fused_256_kernel<Int8Group32><<<grid, block, 0, stream>>>(
+            d_q_raw, d_k_in, d_v_in, d_q_norm_w, d_k_norm_w, d_pos_ids, d_page_table,
+            d_meta, host_start_pos, d_q_out, d_gate_out,
+            static_cast<Int8Group32*>(d_k_pages), static_cast<Int8Group32*>(d_v_pages),
+            cfg.num_q_heads, cfg.num_kv_heads, cfg.page_tokens, eps, rope_theta);
+    } else {
+        qsa_prep_qkv_append_fused_256_kernel<Int4Group32><<<grid, block, 0, stream>>>(
+            d_q_raw, d_k_in, d_v_in, d_q_norm_w, d_k_norm_w, d_pos_ids, d_page_table,
+            d_meta, host_start_pos, d_q_out, d_gate_out,
+            static_cast<Int4Group32*>(d_k_pages), static_cast<Int4Group32*>(d_v_pages),
+            cfg.num_q_heads, cfg.num_kv_heads, cfg.page_tokens, eps, rope_theta);
+    }
     HIP_CHECK(hipGetLastError());
 }
 
@@ -3154,8 +3265,8 @@ void qsa_prefill_causal_int4_batch(
     const __half* d_q,
     const __half* d_gate,
     const int32_t* d_page_table,
-    const Int4Group32* d_k_pages,
-    const Int4Group32* d_v_pages,
+    const void* d_k_pages,
+    const void* d_v_pages,
     bool has_indexer,
     const __half* d_idx_qk,
     const __half* d_idx_q_norm_w,
@@ -3174,7 +3285,8 @@ void qsa_prefill_causal_int4_batch(
     float rope_theta,
     hipStream_t stream,
     const QsaStepMeta* d_meta,
-    int score_stride)
+    int score_stride,
+    bool kv_i8)
 {
     if (M <= 0) return;
     const int block_budget = cfg.indexer_block_budget;
@@ -3224,21 +3336,27 @@ void qsa_prefill_causal_int4_batch(
     }
 
     const bool use_wmma_dense = (M >= 16) && (cfg.num_q_heads == 16) && (cfg.num_kv_heads == 2);
-    if (use_wmma_dense) {
-        qsa_prefill_causal_wmma_int4_kernel<<<dim3(cfg.num_q_heads >> 1, (M + 15) >> 4), dim3(256), 0, stream>>>(
-            d_q, d_gate, d_page_table, d_k_pages, d_v_pages,
-            has_indexer && (d_selected_blocks_batch != nullptr),
-            block_budget, start_pos, d_meta, M,
-            cfg.num_q_heads, cfg.num_kv_heads, cfg.page_tokens, d_out);
-    }
-    if (!use_wmma_dense || (has_indexer && d_selected_blocks_batch != nullptr)) {
-        qsa_prefill_causal_gqa8_int4_kernel<<<dim3(cfg.num_kv_heads, M), dim3(256), 0, stream>>>(
-            d_q, d_gate, d_page_table, d_k_pages, d_v_pages,
-            (has_indexer ? d_selected_blocks_batch : nullptr),
-            sel_stride, block_budget, start_pos, d_meta,
-            cfg.num_q_heads, cfg.num_kv_heads, cfg.page_tokens, d_out,
-            M, use_wmma_dense);
-    }
+    auto launch_prefill = [&]<typename Grp>() {
+        const Grp* kp = static_cast<const Grp*>(d_k_pages);
+        const Grp* vp = static_cast<const Grp*>(d_v_pages);
+        if (use_wmma_dense) {
+            qsa_prefill_causal_wmma_int4_kernel<Grp><<<dim3(cfg.num_q_heads >> 1, (M + 15) >> 4), dim3(256), 0, stream>>>(
+                d_q, d_gate, d_page_table, kp, vp,
+                has_indexer && (d_selected_blocks_batch != nullptr),
+                block_budget, start_pos, d_meta, M,
+                cfg.num_q_heads, cfg.num_kv_heads, cfg.page_tokens, d_out);
+        }
+        if (!use_wmma_dense || (has_indexer && d_selected_blocks_batch != nullptr)) {
+            qsa_prefill_causal_gqa8_int4_kernel<Grp><<<dim3(cfg.num_kv_heads, M), dim3(256), 0, stream>>>(
+                d_q, d_gate, d_page_table, kp, vp,
+                (has_indexer ? d_selected_blocks_batch : nullptr),
+                sel_stride, block_budget, start_pos, d_meta,
+                cfg.num_q_heads, cfg.num_kv_heads, cfg.page_tokens, d_out,
+                M, use_wmma_dense);
+        }
+    };
+    if (kv_i8) launch_prefill.template operator()<Int8Group32>();
+    else       launch_prefill.template operator()<Int4Group32>();
     HIP_CHECK(hipGetLastError());
 }
 
@@ -3328,8 +3446,8 @@ void qsa_indexer_update_k_only(
 }
 
 void kv_copy_page_all_layers_gpu(
-    Int4Group32* const* d_k_ptrs,
-    Int4Group32* const* d_v_ptrs,
+    void* const* d_k_ptrs,
+    void* const* d_v_ptrs,
     Int8Vec128* const* d_idx_ptrs,
     int num_layers,
     int32_t src_phys,
