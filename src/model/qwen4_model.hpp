@@ -17,6 +17,7 @@
 #include "kernels/speculative_state.hpp"
 #include "loader/safetensors.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -189,6 +190,7 @@ struct GenerateResult {
     size_t batched_decode_tokens = 0;
     bool effort_spliced = false;
     bool continuation_replayed = false;
+    double prefill_ms = 0.0;   // prefill-only wall time (0 when nothing was prefilled)
     double ttft_ms = 0.0;
     double decode_ms = 0.0;
     double total_ms = 0.0;
@@ -268,6 +270,16 @@ public:
     uint64_t hip_graph_captures() const { return hip_graph_captures_; }
     uint64_t speculative_drafted_total() const { return spec_drafted_total_; }
     uint64_t speculative_accepted_total() const { return spec_accepted_total_; }
+    // Lock-free prefill progress for external dashboards (/stats, /v1/metrics).
+    struct PrefillLiveInfo {
+        bool active = false;
+        uint64_t done_tokens = 0;
+        uint64_t total_tokens = 0;
+        double elapsed_ms = 0.0;
+    };
+    PrefillLiveInfo prefill_live_info() const;
+    uint64_t last_prefill_tokens() const { return last_prefill_tokens_.load(std::memory_order_relaxed); }
+    double last_prefill_ms() const { return last_prefill_ms_.load(std::memory_order_relaxed); }
     void reset_ngram_draft_cache();
     const Qwen4ModelConfig& config() const { return cfg_; }
 
@@ -437,6 +449,14 @@ private:
     HipGraphRunner graph_prefill_seg0_[kNumPrefillBuckets];
     HipGraphRunner graph_prefill_seg1_[kNumPrefillBuckets];
     uint64_t hip_graph_captures_ = 0;
+
+    // Live prefill progress / last-prefill timing (read lock-free by the HTTP server).
+    std::atomic<uint64_t> prefill_live_done_{0};
+    std::atomic<uint64_t> prefill_live_total_{0};
+    std::atomic<uint64_t> prefill_live_start_ns_{0};
+    std::atomic<int> prefill_live_active_{0};
+    std::atomic<uint64_t> last_prefill_tokens_{0};
+    std::atomic<double> last_prefill_ms_{0.0};
 
     // Speculative decoding telemetry + learned cross-turn trigram table (64K entries = 2 MiB host RAM)
     uint64_t spec_drafted_total_ = 0;

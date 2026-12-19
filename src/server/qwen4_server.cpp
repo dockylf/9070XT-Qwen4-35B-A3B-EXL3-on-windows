@@ -1,4 +1,7 @@
 #include <sys/socket.h>
+#ifdef _WIN32
+#include <shellapi.h>
+#endif
 #include "core/hip_utils.hpp"
 #include "loader/checkpoint_loader.hpp"
 #include "loader/safetensors.hpp"
@@ -98,6 +101,7 @@ int main(int argc, char** argv) {
     std::string model_dir;
     bool kvmem_host_kv = false;
     bool kv_int8 = false;
+    bool open_stats = false;
     bool explicit_model_name = false;
     std::vector<ModelSpec> extra_models;
 
@@ -146,6 +150,7 @@ int main(int argc, char** argv) {
         else if (arg == "--no-speculative") srv_cfg.use_speculative_decode = false;
         else if (arg == "--kvmem") kvmem_host_kv = true;
         else if (arg == "--kv-int8") kv_int8 = true;
+        else if (arg == "--open-stats") open_stats = true;
         else if (arg == "--benchmark") benchmark_only = true;
         else if (arg == "--multimodal-benchmark") multimodal_bench = true;
         else if (arg == "--eval") run_eval = true;
@@ -637,6 +642,7 @@ int main(int argc, char** argv) {
                 srv_cfg.use_batched_prefill ? "ON" : "OFF",
                 srv_cfg.use_speculative_decode ? "ON" : "OFF");
     std::printf("Endpoints:\n"
+                "  Dashboard:     GET /stats (live web UI) | GET /stats/data\n"
                 "  System:        GET /health | GET /v1/metrics | GET /v1/models | GET /models | GET /v1/models/{id}\n"
                 "  OpenAI Chat:   POST /v1/chat/completions | POST /v1/completions\n"
                 "  Responses:     POST /v1/responses | GET/DELETE /v1/responses/{id} | GET /v1/responses/{id}/input_items\n"
@@ -645,6 +651,35 @@ int main(int argc, char** argv) {
                 "                 GET/POST /v1/conversations/{id}/items | GET/PATCH/DELETE /v1/conversations/{id}/items/{item_id}\n"
                 "                 POST /v1/conversations/{id}/compact\n"
                 "  Anthropic:     POST /v1/messages | POST /v1/messages/count_tokens\n");
+    {
+        std::string dash_url = "http://" + srv_cfg.host + ":" + std::to_string(bound) + "/stats";
+        if (const char* sk = std::getenv("QWEN4_SESSION_KEY"); sk && *sk) {
+            // Embed the bearer key so the page can call /stats/data; percent-encode
+            // anything outside the unreserved URL set.
+            std::string enc;
+            for (const unsigned char* p = reinterpret_cast<const unsigned char*>(sk); *p; ++p) {
+                const unsigned char c = *p;
+                if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                    (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~') {
+                    enc.push_back(static_cast<char>(c));
+                } else {
+                    char buf[4];
+                    std::snprintf(buf, sizeof(buf), "%%%02X", c);
+                    enc += buf;
+                }
+            }
+            dash_url += "?key=" + enc;
+        }
+        std::printf("Web dashboard: %s\n", dash_url.c_str());
+        std::fflush(stdout);
+#ifdef _WIN32
+        if (open_stats) {
+            ShellExecuteA(nullptr, "open", dash_url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        }
+#else
+        (void)open_stats;
+#endif
+    }
     std::fflush(stdout);
 
     server.serve_forever();

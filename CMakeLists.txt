@@ -18,8 +18,8 @@ if(WIN32)
     # Global type/macros (ssize_t, sigaction, qw_aligned_free).
     # Plain flag (no genex) because this whole block is WIN32-only.
     add_compile_options("-include" "${WINCOMPAT_DIR}/win_compat.hpp")
-    # Winsock2 / Win32 libraries.
-    link_libraries(ws2_32)
+    # Winsock2 / Win32 libraries (shell32 for ShellExecuteA in --open-stats).
+    link_libraries(ws2_32 shell32)
     # zlib + libwebpdevoder are only used by vision/image_decoder.cpp.
     # Prebuilt MSVC libs are provided in wincompat/lib when available.
     if(EXISTS "${WINCOMPAT_DIR}/lib/zlib.lib")
@@ -39,6 +39,15 @@ find_package(rocblas REQUIRED PATHS /opt/rocm)
 find_package(rocprim REQUIRED PATHS /opt/rocm)
 set(CMAKE_BUILD_RPATH "/opt/rocm/lib")
 
+# Embed the live stats dashboard page into the server binary (GET /stats).
+set(QWEN4_DASHBOARD_HTML "${CMAKE_CURRENT_SOURCE_DIR}/src/server/dashboard.html")
+if(EXISTS "${QWEN4_DASHBOARD_HTML}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${QWEN4_DASHBOARD_HTML}")
+    file(READ "${QWEN4_DASHBOARD_HTML}" QWEN4_DASHBOARD_CONTENT)
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/dashboard_html.inc"
+        "static const char kDashboardHtml[] = R\"QW4DASH(${QWEN4_DASHBOARD_CONTENT})QW4DASH\";\n")
+endif()
+
 add_library(qwen4_engine STATIC
     src/loader/safetensors.cpp
     src/loader/checkpoint_loader.cpp
@@ -55,6 +64,7 @@ add_library(qwen4_engine STATIC
     src/server/output_parser.cpp
     src/server/conversation_store.cpp
     src/server/http_api.cpp
+    src/server/hw_telemetry.cpp
     src/kernels/exl3_gemv.hip
     src/kernels/exl3_wmma.hip
     src/kernels/hyper_conn.hip
@@ -69,6 +79,9 @@ add_library(qwen4_engine STATIC
 target_include_directories(qwen4_engine PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     /opt/rocm/include
+)
+target_include_directories(qwen4_engine PRIVATE
+    ${CMAKE_CURRENT_BINARY_DIR}
 )
 
 target_compile_options(qwen4_engine PRIVATE

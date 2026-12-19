@@ -2655,6 +2655,34 @@ void Qwen4DecodeEngine::prefill_chunk_wmma(
     }
 }
 
+namespace {
+inline uint64_t prefill_now_ns() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+// Clears the engine-wide "prefill in progress" flag on every exit path.
+struct PrefillLiveGuard {
+    std::atomic<int>& flag;
+    explicit PrefillLiveGuard(std::atomic<int>& f) : flag(f) {
+        flag.store(1, std::memory_order_release);
+    }
+    ~PrefillLiveGuard() { flag.store(0, std::memory_order_release); }
+};
+}  // namespace
+
+Qwen4DecodeEngine::PrefillLiveInfo Qwen4DecodeEngine::prefill_live_info() const {
+    PrefillLiveInfo info;
+    info.active = prefill_live_active_.load(std::memory_order_acquire) != 0;
+    info.total_tokens = prefill_live_total_.load(std::memory_order_relaxed);
+    info.done_tokens = prefill_live_done_.load(std::memory_order_relaxed);
+    const uint64_t start_ns = prefill_live_start_ns_.load(std::memory_order_relaxed);
+    if (info.active && start_ns != 0) {
+        const uint64_t now_ns = prefill_now_ns();
+        if (now_ns > start_ns) info.elapsed_ms = static_cast<double>(now_ns - start_ns) / 1e6;
+    }
+    return info;
+}
+
 GenerateResult Qwen4DecodeEngine::generate_with_stats(
     const std::vector<int32_t>& prompt_ids,
     const GenerateOptions& opts,
@@ -2673,6 +2701,9 @@ GenerateResult Qwen4DecodeEngine::generate_impl(
     if (prompt_ids.empty()) return res;
     res.prompt_tokens = prompt_ids.size();
     if (opts.should_abort && opts.should_abort()) return res;
+    // New request: clear the previous prefill result until this one finishes.
+    last_prefill_tokens_.store(0, std::memory_order_relaxed);
+    last_prefill_ms_.store(0.0, std::memory_order_relaxed);
 
     auto t_start = std::chrono::steady_clock::now();
 
@@ -2866,6 +2897,8 @@ GenerateResult Qwen4DecodeEngine::generate_impl(
 
     int pos = static_cast<int>(start_pos);
     int32_t next_tok = 0;
+    std::chrono::steady_clock::time_point t_prefill_start{};
+    bool did_prefill = false;
 
     if (start_pos == exec_ids.size() && match.has_next_tok && is_deterministic && step0_suppress_tok < 0) {
         // 100% exact prompt cache hit — ZERO prefill tokens needed!
@@ -2873,6 +2906,19 @@ GenerateResult Qwen4DecodeEngine::generate_impl(
         res.prefilled_tokens = 0;
         HIP_CHECK(hipStreamSynchronize(compute_stream_));
     } else {
+        t_prefill_start = std::chrono::steady_clock::now();
+        did_prefill = true;
+        prefill_live_total_.store(
+            exec_ids.size() > start_pos ? static_cast<uint64_t>(exec_ids.size() - start_pos) : 0,
+            std::memory_order_relaxed);
+        prefill_live_done_.store(0, std::memory_order_relaxed);
+        prefill_live_start_ns_.store(prefill_now_ns(), std::memory_order_release);
+        PrefillLiveGuard prefill_live_guard(prefill_live_active_);
+        auto publish_prefill_done = [&](size_t done_pos) {
+            prefill_live_done_.store(
+                done_pos > start_pos ? static_cast<uint64_t>(done_pos - start_pos) : 0,
+                std::memory_order_relaxed);
+        };
         // Build sorted checkpoint schedule strictly in (start_pos, exec_ids.size())
         struct CpItem {
             size_t pos;
@@ -3088,6 +3134,7 @@ GenerateResult Qwen4DecodeEngine::generate_impl(
                     prefill_token_nohead(t2, t1, t0, pos++, opts.use_hip_graph);
                     mtp_sync_after_main(pos - 1, 1, compute_stream_, 0);
                     ++i;
+                    publish_prefill_done(i);
                 }
                 if (hit_cp && i == cps[cp_idx].pos) {
                     prefix_cache_.save_snapshot(cache_exec_ids.data(), i, d_recurrent_slab_,
@@ -3150,6 +3197,7 @@ GenerateResult Qwen4DecodeEngine::generate_impl(
                     pos += chunk_m;
                     i += static_cast<size_t>(chunk_m);
                     last_batch_m = chunk_m;
+                    publish_prefill_done(i);
                 }
 
                 while (seg_end - i >= 2) {
@@ -3180,6 +3228,7 @@ GenerateResult Qwen4DecodeEngine::generate_impl(
                     pos += step_m;
                     i += static_cast<size_t>(step_m);
                     last_batch_m = step_m;
+                    publish_prefill_done(i);
                 }
 
                 while (i < seg_end) {
@@ -3202,6 +3251,7 @@ GenerateResult Qwen4DecodeEngine::generate_impl(
                         last_batch_m = 1;
                     }
                     ++i;
+                    publish_prefill_done(i);
                 }
 
                 if (hit_cp && i == cps[cp_idx].pos) {
@@ -3240,6 +3290,12 @@ GenerateResult Qwen4DecodeEngine::generate_impl(
     }
 
     auto t_first_tok = std::chrono::steady_clock::now();
+    if (did_prefill) {
+        res.prefill_ms = std::chrono::duration<double, std::milli>(t_first_tok - t_prefill_start).count();
+        prefill_live_active_.store(0, std::memory_order_release);
+        last_prefill_tokens_.store(res.prefilled_tokens, std::memory_order_relaxed);
+        last_prefill_ms_.store(res.prefill_ms, std::memory_order_relaxed);
+    }
     res.ttft_ms = std::chrono::duration<double, std::milli>(t_first_tok - t_start).count();
 
     res.tokens.reserve(static_cast<size_t>(std::max(0, opts.max_new_tokens)));

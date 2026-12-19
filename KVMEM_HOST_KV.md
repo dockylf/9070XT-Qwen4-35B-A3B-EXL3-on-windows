@@ -84,6 +84,28 @@ Cost (9070 XT 16 GB, 2.5 bpw, 320K ctx, `--no-vision`):
 | host KV (pinned) | — | 1980 MiB | 3960 MiB |
 | free VRAM after load | 1.58 GiB | 3.51 GiB | 3.51 GiB |
 
+## Prefill throughput with host KV (measured)
+
+Cold prefill on the 3.0 bpw checkpoint (`--no-vision`, one request, graph
+warm, `prefill_tok_s` = prefilled tokens / prefill-only ms):
+
+| KV placement | 5.5k-token prompt | 23.6k-token prompt |
+| --- | ---: | ---: |
+| VRAM int4 KV (`--ctx 65536`) | 4470 tok/s | 4322 tok/s |
+| VRAM int8 KV (`--ctx 65536 --kv-int8`) | 4506 tok/s | 4357 tok/s |
+| host int4 KV (`--ctx 1048576 --kvmem`) | 2231 tok/s | 1809 tok/s |
+| host int8 KV (`--ctx 1048576 --kvmem --kv-int8`) | 1741 tok/s | 1364 tok/s |
+
+So the prefill slowdown at large context comes from QSA sparse attention
+reading past KV (up to 512 selected 4-token blocks per query token) from
+pinned host RAM over PCIe: VRAM KV is ~2.4-3.2x faster. `--kv-int8` adds
+another ~25% prefill / ~8% decode cost over int4 on the host tier (it doubles
+KV bytes over PCIe), while on the VRAM tier int8 and int4 prefill are equal.
+Practical options: keep context small enough for VRAM KV when prefill speed
+matters, or run `--kvmem` (int4 host KV) if the extra KV precision is not
+required. A VRAM hot-page cache for the host tier is the next step for
+long-context prefill.
+
 `--eval` 5/5 correct with int8 KV; default int4 path unchanged (regression
 check 6.46 ms). INT8 doubles KV bytes: without `--kvmem` it fits only to
 ~170K ctx in 16 GB VRAM — use `--kvmem` for 320K/1M.

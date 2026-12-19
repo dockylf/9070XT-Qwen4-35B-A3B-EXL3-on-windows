@@ -81,10 +81,37 @@ build\qwen4_server.exe --load-weights --model-dir <model dir> --no-vision ^
 ```
 
 Batch helpers are included (`run_cli.bat`, `run_server.bat`,
-`run_benchmark.bat`, `show_stats.bat`). Edit the `ROOT`/`MODEL` paths at the
+`run_benchmark.bat`). Edit the `ROOT`/`MODEL` paths at the
 top before use. `run_server.bat` also sets the API key (`QWEN4_SESSION_KEY`);
 clients must send `Authorization: Bearer <key>` (only this header is
 accepted, not `x-api-key`).
+
+## Live dashboard (built into the server)
+
+`qwen4_server` serves its own real-time dashboard on the same port, no extra
+process needed:
+
+- `GET /stats` — embedded HTML page (auto-opened by `run_server.bat` via
+  `--open-stats`; also printed at startup as `Web dashboard: http://.../stats?key=...`).
+- `GET /stats/data` — JSON snapshot (bearer key required, same as `/v1/metrics`):
+  prefill/decode live speed + progress, context usage, VRAM, system RAM and
+  hardware power.
+
+Six panels, refreshed every second with a 2-minute sparkline each:
+
+| Panel | Source |
+| --- | --- |
+| PREFILL 速度 | engine lock-free prefill progress (`prefill_done/total`, prefill-only ms). Cache hits show 前缀缓存命中 instead of a bogus rate |
+| DECODE 速度 | live tokens/s while decoding + last request; speculative accept % |
+| 功耗 | dGPU board power (RX 9070 XT, ADL PMLOG_BOARD_POWER sensor 73) + CPU package + iGPU GFX power, temps, fan |
+| 内存占用 | `GlobalMemoryStatusEx` |
+| 显存占用 | `hipMemGetInfo` |
+| 上下文占用 | prompt + generated tokens vs `--ctx` limit, KV page usage |
+
+ADL is loaded dynamically (`atiadlxx.dll`); without it the power panel shows
+"不可用" and everything else keeps working. The engine records `prefill_ms`
+separately from TTFT (which includes queueing/snapshot restore) and reports it
+in `GenerateResult` / `/stats/data`; response `timings` still carry `ttft_ms`.
 
 ## Measured on RX 9070 XT (Windows 11, `--no-vision`)
 
