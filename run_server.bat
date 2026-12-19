@@ -39,7 +39,8 @@ if not exist "%MODEL%\tokenizer.json" goto MISSING
   --port 8080 ^
   --ctx 327680 ^
   --max-output-tokens 65536 ^
-  --effort high
+  --effort high ^
+  --kvmem
 
 echo.
 echo [server exited] code = %ERRORLEVEL%
