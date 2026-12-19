@@ -2625,6 +2625,10 @@ void moe_decode_exl3_batch(
                     launch_k1.template operator()<5>();
                     launch_k2.template operator()<kExl3Bpw2_5>();
                     launch_k3.template operator()<kExl3Bpw2_5, 5>();
+                } else if (layer.shared_bpw == 5 && layer.gate_bpw == 3 && layer.down_bpw == 3) {
+                    launch_k1.template operator()<5>();
+                    launch_k2.template operator()<3>();
+                    launch_k3.template operator()<3, 5>();
                 } else if (layer.shared_bpw == 4 && layer.gate_bpw == 4 && layer.down_bpw == 4) {
                     launch_k1.template operator()<4>();
                     launch_k2.template operator()<4>();
@@ -2778,6 +2782,7 @@ void moe_prefill_wmma_exl3(
         };
         if (layer.codebook == Exl3Codebook::Mul1) {
             if (bpw == kExl3Bpw2_5) project.template operator()<kExl3Bpw2_5, 1>();
+            else if (bpw == 3) project.template operator()<3, 1>();
             else if (bpw == 4) project.template operator()<4, 1>();
             else throw std::invalid_argument("moe_prefill_wmma_exl3: unsupported mul1 bpw");
         } else {

@@ -740,6 +740,7 @@ void dispatch_wmma_bpw(
     if constexpr (CB == 1) {
         switch (bpw) {
             case kExl3Bpw2_5: launch_wmma_typed<kExl3Bpw2_5, 1>(d_trellis, d_x_rot, d_y_rot, M, K, N, stream); break;
+            case 3:           launch_wmma_typed<3, 1>(d_trellis, d_x_rot, d_y_rot, M, K, N, stream); break;
             case 4:           launch_wmma_typed<4, 1>(d_trellis, d_x_rot, d_y_rot, M, K, N, stream); break;
             case 5:           launch_wmma_typed<5, 1>(d_trellis, d_x_rot, d_y_rot, M, K, N, stream); break;
             case 6:           launch_wmma_typed<6, 1>(d_trellis, d_x_rot, d_y_rot, M, K, N, stream); break;

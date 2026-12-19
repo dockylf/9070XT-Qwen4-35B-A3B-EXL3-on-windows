@@ -43,6 +43,11 @@ Host RAM price: **1980 MiB pinned** at 320K (scales linearly, ~6.3 GiB at 1M).
 With +1.93 GiB of VRAM freed, the **3.0 bpw checkpoint (13.90 GiB weights,
 +1.87 GiB vs 2.5 bpw) now fits at full 320K context** on the 16 GB card.
 
+Measured on the 3.0 bpw checkpoint (`--ctx 327680 --kvmem --kv-int8`,
+`--no-vision`): free VRAM after load 1.64 GiB, pinned host KV 3960 MiB,
+`--eval --effort high` 5 tasks / 604 tok = **333.2 tok/s** decode, spec
+accept 78.8%, all answers correct; 2045-token prompt prefill TTFT 673 ms.
+
 ## Limits / not done yet
 
 - Zero-copy reads inside the attention kernel (PCIe), not an explicit

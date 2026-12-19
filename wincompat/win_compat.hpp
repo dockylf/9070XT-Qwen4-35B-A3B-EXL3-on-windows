@@ -78,6 +78,17 @@ inline int sigaction(int sig, const struct sigaction* act, struct sigaction* /*o
 #include <cstdarg>
 inline void qw_aligned_free(void* p) { _aligned_free(p); }
 
+// POSIX setenv/unsetenv over the Windows CRT environment.
+inline int setenv(const char* name, const char* value, int overwrite) {
+    if (!name) return -1;
+    if (!overwrite && std::getenv(name) != nullptr) return 0;
+    return _putenv_s(name, value ? value : "") == 0 ? 0 : -1;
+}
+inline int unsetenv(const char* name) {
+    if (!name) return -1;
+    return _putenv_s(name, "") == 0 ? 0 : -1;
+}
+
 // dprintf(fd, fmt, ...): POSIX "print to fd". Used only on the lease control
 // fd (a socket) in qwen4_server.cpp. Format into a buffer then write().
 inline int qw_dprintf(int fd, const char* fmt, ...) {

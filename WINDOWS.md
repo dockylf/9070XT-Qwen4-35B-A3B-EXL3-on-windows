@@ -102,10 +102,38 @@ Notable: VRAM must be free. If another process holds several GB of VRAM,
 Windows WDDM pages the weights out and decode drops to ~1/5 speed
 (25 ms/tok instead of 8 ms/tok). Check with Task Manager / `Get-Counter`.
 
+## 3.0 bpw checkpoint (mul1, experts at 3.0 bpw)
+
+The 3.0 bpw re-quant (same tensor names, all `mul1` codebook: routed experts
+3.0 bpw, shared expert 5.0, linear/full-attn projections 5.0, indexer 6.0,
+lm_head 6.0, MTP 4.0) now runs on the same binary:
+
+- `exl3_gemv.hip`: `case 3` added to the mul1 branch of `dispatch_bpw_m`
+  (GEMV) and `dispatch_reconstruct_bpw`.
+- `exl3_wmma.hip`: `case 3` added to the mul1 branch of `dispatch_wmma_bpw`
+  (covers the MTP-layer 4.0 path and any 3.0 dense projection).
+- `moe_grouped.hip`: decode combo `(shared 5, gate/up 3, down 3)` in
+  `moe_decode_exl3_batch`, and `bpw == 3` in the mul1 branch of
+  `moe_prefill_wmma_exl3` (`moe_grouped_wmma_kernel<3, 1, ...>`).
+
+Measured (RX 9070 XT, `--no-vision`, `--ctx 327680 --kvmem --kv-int8`):
+
+| | 3.0 bpw |
+| --- | --- |
+| free VRAM after load | 1.64 GiB |
+| pinned host KV (int8) | 3960 MiB |
+| `--eval --effort high`, 5 tasks, 604 tok | 333.2 tok/s, spec accept 78.8%, 5/5 answers correct |
+| 34-tok prompt, 96-tok reasoning reply (server) | TTFT 71 ms, 268 tok/s decode |
+| 2045-tok prompt prefill | TTFT 673 ms (~3.0k tok/s), answer correct |
+
+Note: the model dir's `model.safetensors.index.json` / `quantization_config.json`
+are still the originals from the 2.5 bpw upload; the engine reads safetensors
+headers directly, so this is harmless.
+
 ## Known limits
 
-- Only the 16 GB / 2.5 bpw checkpoint was exercised end-to-end. Vision and
-  `--continuous-batch` are untested (they compile and link).
+- Only the 16 GB / 2.5 bpw and 3.0 bpw checkpoints were exercised end-to-end.
+  Vision and `--continuous-batch` are untested (they compile and link).
 - `--benchmark`'s MTP micro-timings (draft/verify) are not reliable on
   Windows yet; use `--eval` / `--prompt` end-to-end numbers.
 - `QWEN4_PROFILE` / benchmark timing hooks were removed from the tree;
