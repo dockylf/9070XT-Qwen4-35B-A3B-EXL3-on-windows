@@ -67,6 +67,7 @@ add_library(qwen4_engine STATIC
     src/server/hw_telemetry.cpp
     src/kernels/exl3_gemv.hip
     src/kernels/exl3_wmma.hip
+    src/kernels/exl3_wmma_i8.hip
     src/kernels/hyper_conn.hip
     src/kernels/moe_grouped.hip
     src/kernels/mtp_shortlist.hip
@@ -135,8 +136,11 @@ add_executable(test_phase4_wmma_mtp tests/test_phase4_wmma_mtp.cpp)
 target_link_libraries(test_phase4_wmma_mtp PRIVATE qwen4_engine)
 target_compile_options(test_phase4_wmma_mtp PRIVATE -O3 -march=native -Wall -Wextra)
 
-add_executable(tmp_wmma_peak tests/tmp_wmma_peak.hip)
-target_link_libraries(tmp_wmma_peak PRIVATE hip::host)
+
+
+
+
+
 
 # OpenAI-Compatible HTTP Server & CLI Runner
 add_executable(qwen4_server src/server/qwen4_server.cpp)

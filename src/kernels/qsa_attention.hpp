@@ -223,7 +223,20 @@ void qsa_prep_qkv_append_fused_fp16(
     float eps = 1e-6f,
     float rope_theta = 10000000.0f,
     hipStream_t stream = nullptr,
-    bool kv_i8 = false);
+    bool kv_i8 = false,
+    float* d_rope_table = nullptr);   // [M, 64] FP32 precomputed mRoPE cos/sin (prefill fast path)
+
+// Scratch for the sparse-union prefill attention path: per-16-query-tile union of
+// the indexer-selected 4-token KV blocks, with a 16-bit per-query membership mask.
+struct QsaSparseUnionScratch {
+    int32_t* bitmap = nullptr;   // [num_tiles * bitmap_words]
+    int32_t* prefix = nullptr;   // [num_tiles * bitmap_words]
+    int32_t* blocks = nullptr;   // [num_tiles * u_cap]
+    uint32_t* masks = nullptr;   // [num_tiles * u_cap]
+    int32_t* counts = nullptr;   // [num_tiles]
+    int bitmap_words = 0;
+    int u_cap = 0;
+};
 
 // Zero-scratch GQA-8 Batched Causal Prefill QSA Attention (M in 1..256, all context lengths 0..384K):
 //   - Updates group-4 QSA indexer tail & idx_k_cache across all M tokens
@@ -264,7 +277,9 @@ void qsa_prefill_causal_int4_batch(
     int32_t* d_stage_list = nullptr,
     int32_t* d_stage_count = nullptr,
     int stage_cap_blocks = 0,
-    int max_staged_blocks = 0);
+    int max_staged_blocks = 0,
+    // Optional sparse-union scratch (null = legacy per-query sparse kernel only).
+    const QsaSparseUnionScratch* union_scratch = nullptr);
 
 // Batched WMMA QSA Indexer Scoring + Parallel Top-K selection (public for direct parity/bench testing).
 void qsa_indexer_score_select_batch_gpu(

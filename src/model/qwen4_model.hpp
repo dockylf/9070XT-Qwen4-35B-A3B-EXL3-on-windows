@@ -9,6 +9,7 @@
 #include "kernels/deltanet.hpp"
 #include "kernels/exl3_gemv.hpp"
 #include "kernels/exl3_wmma.hpp"
+#include "kernels/exl3_wmma_i8.hpp"
 #include "kernels/hyper_conn.hpp"
 #include "kernels/moe_grouped.hpp"
 #include "kernels/mtp_shortlist.hpp"
@@ -388,6 +389,7 @@ private:
                          hipStream_t stream, bool use_devpos = false,
                          bool per_tok_qsa = false, bool independent = false);
     void run_layer_prefill_wmma(int l, int start_pos, int M, hipStream_t stream, bool use_devpos = false);
+    void linear_prefill(const Exl3LinearGpu& w, const __half* x, __half* y, int M, hipStream_t stream);
     void run_segment_0_1(int M, hipStream_t stream);
     void run_segment_2_39(int M, OutputHeadMode head_mode, hipStream_t stream, bool per_tok_qsa = false);
     void run_full_40_devpos(int M, OutputHeadMode head_mode, hipStream_t stream, bool per_tok_qsa = false);
@@ -512,6 +514,16 @@ private:
     __half* d_x_norm_ = nullptr;        // [kMaxPrefillM, 2048]
     __half* d_x_rot_ = nullptr;         // [kMaxPrefillM, 8192]
     __half* d_y_rot_ = nullptr;         // [kMaxPrefillM, 8192] (WMMA output scratch)
+    int8_t* d_i8_plane_ = nullptr;      // int8 EXL3 weight fragment plane scratch (32 MiB)
+    int8_t* d_i8_q_ = nullptr;          // [kMaxPrefillM, 4096] int8 activations
+    float*  d_i8_s_ = nullptr;          // [kMaxPrefillM] activation scales
+    float*  d_qsa_rope_table_ = nullptr; // [kMaxPrefillM, 64] precomputed indexer mRoPE cos/sin
+    int8_t* d_hc_q_ = nullptr;           // [kMaxPrefillM, 8192] int8 quantized hc_normed (per 2048 group)
+    float*  d_hc_sx_ = nullptr;          // [kMaxPrefillM, 4] group scales
+    int8_t* d_hc_mid_q_ = nullptr;       // [kMaxPrefillM, 256] int8 SiLU(mid*0.25)
+    float*  d_hc_mid_sx_ = nullptr;      // [kMaxPrefillM] mid row scales
+    size_t  i8_plane_bytes_ = 0;
+    size_t  i8_q_bytes_ = 0;
     __half* d_sub_out_ = nullptr;       // [kMaxPrefillM, 2048]
     __half* d_qkv_ = nullptr;           // [kMaxPrefillM, 8192]
     __half* d_qkv_conv_ = nullptr;      // [kMaxPrefillM, 8192]
@@ -590,6 +602,8 @@ private:
     int32_t* d_stage_count_ = nullptr;   // [4] claimed slot counter
     int kv_stage_cap_blocks_ = 0;
     int kv_stage_max_blocks_ = 0;
+    // Sparse-union prefill attention scratch (per 16-query tile union of selected KV blocks).
+    QsaSparseUnionScratch qsa_union_{};
     float* d_idx_scores_ = nullptr;
     float* d_qsa_split_o_ = nullptr;
     float* d_qsa_split_ml_ = nullptr;
