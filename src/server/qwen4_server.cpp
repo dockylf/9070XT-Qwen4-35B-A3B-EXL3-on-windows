@@ -101,6 +101,7 @@ int main(int argc, char** argv) {
     std::string model_dir;
     bool kvmem_host_kv = false;
     bool kv_int8 = false;
+    int kv_stage_mb = 256;
     bool open_stats = false;
     bool explicit_model_name = false;
     std::vector<ModelSpec> extra_models;
@@ -150,6 +151,7 @@ int main(int argc, char** argv) {
         else if (arg == "--no-speculative") srv_cfg.use_speculative_decode = false;
         else if (arg == "--kvmem") kvmem_host_kv = true;
         else if (arg == "--kv-int8") kv_int8 = true;
+        else if (arg == "--kv-stage-mb" && i + 1 < argc) kv_stage_mb = std::max(0, std::atoi(argv[++i]));
         else if (arg == "--open-stats") open_stats = true;
         else if (arg == "--benchmark") benchmark_only = true;
         else if (arg == "--multimodal-benchmark") multimodal_bench = true;
@@ -169,6 +171,9 @@ int main(int argc, char** argv) {
     if (const char* ki = std::getenv("QWEN4_KV_INT8"); ki && *ki && std::atoi(ki) != 0) {
         kv_int8 = true;
     }
+    if (const char* ks = std::getenv("QWEN4_KV_STAGE_MB"); ks && *ks) {
+        kv_stage_mb = std::max(0, std::atoi(ks));
+    }
     if (kv_int8 && !kvmem_host_kv) {
         std::fprintf(stderr, "[KVMEM] note: INT8 KV doubles KV bytes (36 B/group); "
                              "add --kvmem to keep the full KV history in host RAM for large --ctx\n");
@@ -176,6 +181,7 @@ int main(int argc, char** argv) {
     Qwen4ModelConfig cfg;
     cfg.kvmem_host_kv = kvmem_host_kv;
     cfg.kv_int8 = kv_int8;
+    cfg.kv_stage_mb = kvmem_host_kv ? kv_stage_mb : 0;
     cfg.max_seq_len = ctx_len;
     cfg.max_decode_batch = decode_batch;
     cfg.enable_mtp_shortlist = srv_cfg.use_speculative_decode;

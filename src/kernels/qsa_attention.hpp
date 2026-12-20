@@ -255,7 +255,16 @@ void qsa_prefill_causal_int4_batch(
     hipStream_t stream = nullptr,
     const QsaStepMeta* d_meta = nullptr,
     int score_stride = 0,             // compressed block stride per token in d_scores_scratch
-    bool kv_i8 = false);
+    bool kv_i8 = false,
+    // Optional prefill KV staging (kvmem host KV): gather indexer-selected 4-token KV
+    // blocks into a VRAM staging pool once per layer/chunk before attention. Null = off.
+    void* d_stage_k = nullptr,
+    void* d_stage_v = nullptr,
+    int32_t* d_stage_bt = nullptr,
+    int32_t* d_stage_list = nullptr,
+    int32_t* d_stage_count = nullptr,
+    int stage_cap_blocks = 0,
+    int max_staged_blocks = 0);
 
 // Batched WMMA QSA Indexer Scoring + Parallel Top-K selection (public for direct parity/bench testing).
 void qsa_indexer_score_select_batch_gpu(

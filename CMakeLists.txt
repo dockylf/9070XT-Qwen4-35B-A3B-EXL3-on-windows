@@ -135,6 +135,9 @@ add_executable(test_phase4_wmma_mtp tests/test_phase4_wmma_mtp.cpp)
 target_link_libraries(test_phase4_wmma_mtp PRIVATE qwen4_engine)
 target_compile_options(test_phase4_wmma_mtp PRIVATE -O3 -march=native -Wall -Wextra)
 
+add_executable(tmp_wmma_peak tests/tmp_wmma_peak.hip)
+target_link_libraries(tmp_wmma_peak PRIVATE hip::host)
+
 # OpenAI-Compatible HTTP Server & CLI Runner
 add_executable(qwen4_server src/server/qwen4_server.cpp)
 target_link_libraries(qwen4_server PRIVATE qwen4_engine)

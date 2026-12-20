@@ -1,5 +1,6 @@
 #include "model/qwen4_model.hpp"
 #include "kernels/exl3_codebook.cuh"
+#include "core/qprof.hpp"
 
 #include <immintrin.h>
 
@@ -183,6 +184,13 @@ void Qwen4DecodeEngine::free_all() {
     max_kv_pages_ = 0;
     max_compressed_blocks_ = 0;
     kv_page_bytes_per_layer_ = 0;
+    d_kv_stage_k_ = nullptr;
+    d_kv_stage_v_ = nullptr;
+    d_stage_bt_ = nullptr;
+    d_stage_list_ = nullptr;
+    d_stage_count_ = nullptr;
+    kv_stage_cap_blocks_ = 0;
+    kv_stage_max_blocks_ = 0;
 
     if (engram_ready_ev_) { (void)hipEventDestroy(engram_ready_ev_); engram_ready_ev_ = nullptr; }
     if (engram_consumed_ev_) { (void)hipEventDestroy(engram_consumed_ev_); engram_consumed_ev_ = nullptr; }
@@ -683,6 +691,35 @@ void Qwen4DecodeEngine::allocate_runtime_buffers() {
     prefix_cache_.init(cfg_.prefix_cache, max_kv_pages_, cfg_.qsa.page_tokens,
                        recurrent_slab_bytes_, kv_page_bytes_per_layer_,
                        std::move(full_k_list), std::move(full_v_list), std::move(full_idx_list));
+
+    // Prefill KV staging: a VRAM pool holding the 4-token KV blocks the QSA indexer
+    // selects for the current chunk, so the sparse/dense prefill attention kernels read
+    // VRAM instead of the pinned host KV mirror over PCIe.
+    if (kvmem_host_kv && cfg_.kv_stage_mb > 0) {
+        const size_t block_groups = static_cast<size_t>(cfg_.qsa.indexer_compress_ratio) *
+                                    static_cast<size_t>(cfg_.qsa.num_kv_heads) *
+                                    static_cast<size_t>(cfg_.qsa.head_dim / 32);
+        const size_t block_bytes = block_groups * kv_group_bytes;
+        const size_t budget = static_cast<size_t>(cfg_.kv_stage_mb) * 1024u * 1024u;
+        size_t cap = budget / (2u * block_bytes);
+        if (cap > 262144u) cap = 262144u;
+        if (cap > static_cast<size_t>(max_compressed_blocks_)) cap = static_cast<size_t>(max_compressed_blocks_);
+        if (cap >= 64u) {
+            kv_stage_cap_blocks_ = static_cast<int>(cap);
+            kv_stage_max_blocks_ = max_compressed_blocks_;
+            const size_t stage_bytes = cap * block_bytes;
+            d_kv_stage_k_ = gpu_alloc<uint8_t>(stage_bytes);
+            d_kv_stage_v_ = gpu_alloc<uint8_t>(stage_bytes);
+            d_stage_bt_ = gpu_alloc<int32_t>(static_cast<size_t>(max_compressed_blocks_) + 8u);
+            d_stage_list_ = gpu_alloc<int32_t>(cap + 8u);
+            d_stage_count_ = gpu_alloc<int32_t>(4u);
+            HIP_CHECK(hipMemset(d_stage_bt_, 0xFF, (static_cast<size_t>(max_compressed_blocks_) + 8u) * sizeof(int32_t)));
+            HIP_CHECK(hipMemset(d_stage_count_, 0, 4u * sizeof(int32_t)));
+            std::printf("[KVSTAGE] prefill KV staging pool: %d blocks (%.1f MiB VRAM), %.0f B/block (K+V)\n",
+                        kv_stage_cap_blocks_, 2.0 * stage_bytes / (1024.0 * 1024.0),
+                        static_cast<double>(2u * block_bytes));
+        }
+    }
 }
 
 void Qwen4DecodeEngine::restore_identity_page_table() {
@@ -2074,46 +2111,82 @@ void Qwen4DecodeEngine::run_layer_prefill_wmma(int l, int start_pos, int M, hipS
 
     const bool fuse_entry_inject = (l > 0) && (l != cfg_.ple_layer_id);
     const bool emit_exit_inject  = (l == cfg_.ple_layer_id - 1) || (l == cfg_.num_layers - 1);
-    run_hc_mix_in(lw.attn_hc, M, stream, fuse_entry_inject);
+    {
+        QProfScope p_hc("hc_attn", stream);
+        run_hc_mix_in(lw.attn_hc, M, stream, fuse_entry_inject);
+    }
 
     if (!lw.is_full_attn) {
         const auto& la = lw.linear_attn;
-        exl3_wmma_forward(la.in_proj_qkv, d_x_norm_, d_qkv_, d_x_rot_, d_y_rot_, M, stream);
-        exl3_wmma_forward(la.in_proj_z,   d_x_norm_, d_z_,   d_x_rot_, d_y_rot_, M, stream);
-        deltanet_conv1d_silu_batch(d_qkv_, la.conv1d_w, d_conv_states_[l], d_qkv_conv_, M, 8192, stream);
-        deltanet_proj_ab_fp16(d_x_norm_, la.in_proj_a_w, la.in_proj_b_w,
-                              d_a_, d_b_, M, D, cfg_.deltanet.num_v_heads, stream);
-        deltanet_recurrent_decode_batch(
-            d_qkv_conv_, d_z_, d_a_, d_b_, la.A_log, la.dt_bias, la.norm_w,
-            d_dn_states_[l], d_dn_out_, M, cfg_.deltanet, stream,
-            reinterpret_cast<float*>(d_y_rot_),
-            reinterpret_cast<float*>(d_x_rot_),
-            d_partial_);
-        exl3_wmma_forward(la.out_proj, d_dn_out_, d_sub_out_, d_x_rot_, d_y_rot_, M, stream);
+        {
+            QProfScope p("gdn_in_proj", stream);
+            exl3_wmma_forward(la.in_proj_qkv, d_x_norm_, d_qkv_, d_x_rot_, d_y_rot_, M, stream);
+            exl3_wmma_forward(la.in_proj_z,   d_x_norm_, d_z_,   d_x_rot_, d_y_rot_, M, stream);
+        }
+        {
+            QProfScope p("gdn_conv_ab", stream);
+            deltanet_conv1d_silu_batch(d_qkv_, la.conv1d_w, d_conv_states_[l], d_qkv_conv_, M, 8192, stream);
+            deltanet_proj_ab_fp16(d_x_norm_, la.in_proj_a_w, la.in_proj_b_w,
+                                  d_a_, d_b_, M, D, cfg_.deltanet.num_v_heads, stream);
+        }
+        {
+            QProfScope p("gdn_scan", stream);
+            deltanet_recurrent_decode_batch(
+                d_qkv_conv_, d_z_, d_a_, d_b_, la.A_log, la.dt_bias, la.norm_w,
+                d_dn_states_[l], d_dn_out_, M, cfg_.deltanet, stream,
+                reinterpret_cast<float*>(d_y_rot_),
+                reinterpret_cast<float*>(d_x_rot_),
+                d_partial_);
+        }
+        {
+            QProfScope p("gdn_out_proj", stream);
+            exl3_wmma_forward(la.out_proj, d_dn_out_, d_sub_out_, d_x_rot_, d_y_rot_, M, stream);
+        }
     } else {
         const auto& fa = lw.full_attn;
-        exl3_wmma_forward(fa.q_proj, d_x_norm_, d_q_raw_, d_x_rot_, d_y_rot_, M, stream);
-        exl3_wmma_forward(fa.k_proj, d_x_norm_, d_k_,     d_x_rot_, d_y_rot_, M, stream);
-        exl3_wmma_forward(fa.v_proj, d_x_norm_, d_v_,     d_x_rot_, d_y_rot_, M, stream);
-        qsa_prep_qkv_append_fused_fp16(
-            d_q_raw_, d_k_, d_v_, fa.q_norm, fa.k_norm, d_pos_ids_, d_page_table_,
-            meta_ptr, start_pos, M, d_q_, d_attn_gate_, d_k_pages_[l], d_v_pages_[l],
-            cfg_.qsa, cfg_.rms_eps, cfg_.rope_theta, stream, cfg_.kv_int8);
+        {
+            QProfScope p("attn_qkv_proj", stream);
+            exl3_wmma_forward(fa.q_proj, d_x_norm_, d_q_raw_, d_x_rot_, d_y_rot_, M, stream);
+            exl3_wmma_forward(fa.k_proj, d_x_norm_, d_k_,     d_x_rot_, d_y_rot_, M, stream);
+            exl3_wmma_forward(fa.v_proj, d_x_norm_, d_v_,     d_x_rot_, d_y_rot_, M, stream);
+        }
+        {
+            QProfScope p("attn_prep_append", stream);
+            qsa_prep_qkv_append_fused_fp16(
+                d_q_raw_, d_k_, d_v_, fa.q_norm, fa.k_norm, d_pos_ids_, d_page_table_,
+                meta_ptr, start_pos, M, d_q_, d_attn_gate_, d_k_pages_[l], d_v_pages_[l],
+                cfg_.qsa, cfg_.rms_eps, cfg_.rope_theta, stream, cfg_.kv_int8);
+        }
         if (fa.has_indexer && d_idx_k_caches_[l] != nullptr && d_idx_k_tails_[l] != nullptr) {
+            QProfScope p("attn_idx_proj", stream);
             exl3_wmma_forward(fa.index_qk_proj, d_x_norm_, d_idx_qk_, d_x_rot_, d_y_rot_, M, stream);
         }
-        qsa_prefill_causal_int4_batch(
-            d_q_, d_attn_gate_, d_page_table_, d_k_pages_[l], d_v_pages_[l],
-            (fa.has_indexer && d_idx_k_caches_[l] != nullptr && d_idx_k_tails_[l] != nullptr),
-            d_idx_qk_, fa.idx_q_norm, fa.idx_k_norm, d_pos_ids_,
-            d_idx_k_tails_[l], d_idx_k_caches_[l], d_idx_q_scratch_,
-            d_idx_scores_, d_selected_blocks_, start_pos, M, d_attn_out_,
-            cfg_.qsa, cfg_.rms_eps, cfg_.rope_theta, stream, meta_ptr,
-            max_compressed_blocks_, cfg_.kv_int8);
-        exl3_wmma_forward(fa.o_proj, d_attn_out_, d_sub_out_, d_x_rot_, d_y_rot_, M, stream);
+        {
+            QProfScope p("attn_core", stream);
+            qsa_prefill_causal_int4_batch(
+                d_q_, d_attn_gate_, d_page_table_, d_k_pages_[l], d_v_pages_[l],
+                (fa.has_indexer && d_idx_k_caches_[l] != nullptr && d_idx_k_tails_[l] != nullptr),
+                d_idx_qk_, fa.idx_q_norm, fa.idx_k_norm, d_pos_ids_,
+                d_idx_k_tails_[l], d_idx_k_caches_[l], d_idx_q_scratch_,
+                d_idx_scores_, d_selected_blocks_, start_pos, M, d_attn_out_,
+                cfg_.qsa, cfg_.rms_eps, cfg_.rope_theta, stream, meta_ptr,
+                max_compressed_blocks_, cfg_.kv_int8,
+                d_kv_stage_k_, d_kv_stage_v_, d_stage_bt_, d_stage_list_, d_stage_count_,
+                kv_stage_cap_blocks_, kv_stage_max_blocks_);
+        }
+        {
+            QProfScope p("attn_o_proj", stream);
+            exl3_wmma_forward(fa.o_proj, d_attn_out_, d_sub_out_, d_x_rot_, d_y_rot_, M, stream);
+        }
     }
-    run_hc_mix_in(lw.mlp_hc, M, stream, /*fuse_prev_inject=*/true);
-    moe_prefill_wmma_exl3(lw.moe, d_x_norm_, d_sub_out_, moe_prefill_scratch_, M, stream);
+    {
+        QProfScope p("hc_mlp", stream);
+        run_hc_mix_in(lw.mlp_hc, M, stream, /*fuse_prev_inject=*/true);
+    }
+    {
+        QProfScope p("moe", stream);
+        moe_prefill_wmma_exl3(lw.moe, d_x_norm_, d_sub_out_, moe_prefill_scratch_, M, stream);
+    }
     if (emit_exit_inject) {
         hc_inject_add_dynamic_fp16(d_streams_, d_sub_out_, d_hc_inject_w_, M, D, stream);
     }
@@ -2653,6 +2726,7 @@ void Qwen4DecodeEngine::prefill_chunk_wmma(
         HIP_CHECK(hipEventRecord(engram_consumed_ev_, compute_stream_));
         engram_consumed_pending_ = true;
     }
+    qprof_dump_and_clear("prefill_chunk");
 }
 
 namespace {
@@ -2701,6 +2775,7 @@ GenerateResult Qwen4DecodeEngine::generate_impl(
     if (prompt_ids.empty()) return res;
     res.prompt_tokens = prompt_ids.size();
     if (opts.should_abort && opts.should_abort()) return res;
+    qprof_set_enabled(std::getenv("QWEN4_QPROF") != nullptr);
     // New request: clear the previous prefill result until this one finishes.
     last_prefill_tokens_.store(0, std::memory_order_relaxed);
     last_prefill_ms_.store(0.0, std::memory_order_relaxed);

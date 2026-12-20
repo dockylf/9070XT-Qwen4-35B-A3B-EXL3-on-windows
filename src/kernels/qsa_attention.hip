@@ -1,4 +1,5 @@
 #include "kernels/qsa_attention.hpp"
+#include "core/qprof.hpp"
 #include "core/hip_utils.hpp"
 
 #include <algorithm>
@@ -2383,7 +2384,10 @@ void qsa_prefill_causal_wmma_int4_kernel(
     int num_q_heads,
     int num_kv_heads,
     int page_tokens,
-    __half* __restrict__ out_batch)                 // [M, 16, 256]
+    __half* __restrict__ out_batch,                 // [M, 16, 256]
+    const Grp* __restrict__ k_stage,
+    const Grp* __restrict__ v_stage,
+    const int32_t* __restrict__ stage_bt)
 {
     if (step_meta != nullptr) {
         start_pos = step_meta->start_pos;
@@ -2402,6 +2406,25 @@ void qsa_prefill_causal_wmma_int4_kernel(
     const int d_sub   = warp & 3;           // 0..3 (owns 64 dims = 4 x 16)
     const int hq      = static_cast<int>(blockIdx.x) * 2 + q_sub;
     const int hkv     = hq >> 3;
+
+    auto resolve_kv = [&](int tok, size_t& base_g, const Grp*& kp, const Grp*& vp) {
+        if (stage_bt != nullptr) {
+            const int slot = stage_bt[tok >> 2];
+            if (slot >= 0) {
+                const int row = slot * 4 + (tok & 3);
+                base_g = (static_cast<size_t>(row) * num_kv_heads + hkv) * 8;
+                kp = k_stage;
+                vp = v_stage;
+                return;
+            }
+        }
+        const int lpage = tok / page_tokens;
+        const int poff  = tok % page_tokens;
+        const int ppage = page_table[lpage];
+        base_g = ((static_cast<size_t>(ppage) * page_tokens + poff) * num_kv_heads + hkv) * 8;
+        kp = k_pages;
+        vp = v_pages;
+    };
 
     constexpr float kScaleLog2E = 0.0625f * kLog2E;
 
@@ -2440,12 +2463,11 @@ void qsa_prefill_causal_wmma_int4_kernel(
             const int slot = warp * 2 + u;
             const int tok  = t_base + slot;
             if (tok < max_seq) {
-                const int lpage = tok / page_tokens;
-                const int poff  = tok % page_tokens;
-                const int ppage = page_table[lpage];
-                const size_t base_g =
-                    ((static_cast<size_t>(ppage) * page_tokens + poff) * num_kv_heads + hkv) * 8;
-                load_dequant_vec256_wave32<Grp>(k_pages + base_g, lane, s_KV[slot]);
+                size_t base_g = 0;
+                const Grp* kp = nullptr;
+                const Grp* vp = nullptr;
+                resolve_kv(tok, base_g, kp, vp);
+                load_dequant_vec256_wave32<Grp>(kp + base_g, lane, s_KV[slot]);
             } else {
                 s_KV[slot][lane] = make_uint4(0u, 0u, 0u, 0u);
             }
@@ -2496,12 +2518,11 @@ void qsa_prefill_causal_wmma_int4_kernel(
             const int slot = warp * 2 + u;
             const int tok  = t_base + slot;
             if (tok < max_seq) {
-                const int lpage = tok / page_tokens;
-                const int poff  = tok % page_tokens;
-                const int ppage = page_table[lpage];
-                const size_t base_g =
-                    ((static_cast<size_t>(ppage) * page_tokens + poff) * num_kv_heads + hkv) * 8;
-                load_dequant_vec256_wave32<Grp>(v_pages + base_g, lane, s_KV[slot]);
+                size_t base_g = 0;
+                const Grp* kp = nullptr;
+                const Grp* vp = nullptr;
+                resolve_kv(tok, base_g, kp, vp);
+                load_dequant_vec256_wave32<Grp>(vp + base_g, lane, s_KV[slot]);
             } else {
                 s_KV[slot][lane] = make_uint4(0u, 0u, 0u, 0u);
             }
@@ -2564,8 +2585,11 @@ void qsa_prefill_causal_gqa8_int4_kernel(
     int num_kv_heads,
     int page_tokens,
     __half* __restrict__ out_batch,                 // [M, 16, 256]
-    int M_total = 0,
-    bool skip_dense_tiles = false)
+    int M_total,
+    bool skip_dense_tiles,
+    const Grp* __restrict__ k_stage,
+    const Grp* __restrict__ v_stage,
+    const int32_t* __restrict__ stage_bt)
 {
     if (step_meta != nullptr) {
         start_pos = step_meta->start_pos;
@@ -2581,6 +2605,25 @@ void qsa_prefill_causal_gqa8_int4_kernel(
     const int hq      = hkv * 8 + warp_id;          // 0..15
     const int seq_len = start_pos + m + 1;
     const int complete_m = seq_len >> 2;
+
+    auto resolve_kv = [&](int tok, size_t& base_g, const Grp*& kp, const Grp*& vp) {
+        if (stage_bt != nullptr) {
+            const int slot = stage_bt[tok >> 2];
+            if (slot >= 0) {
+                const int row = slot * 4 + (tok & 3);
+                base_g = (static_cast<size_t>(row) * num_kv_heads + hkv) * 8;
+                kp = k_stage;
+                vp = v_stage;
+                return;
+            }
+        }
+        const int lpage = tok / page_tokens;
+        const int poff  = tok % page_tokens;
+        const int ppage = page_table[lpage];
+        base_g = ((static_cast<size_t>(ppage) * page_tokens + poff) * num_kv_heads + hkv) * 8;
+        kp = k_pages;
+        vp = v_pages;
+    };
     constexpr float kScaleLog2E = 0.0625f * kLog2E;
     const __half* q_ptr = q_batch + (static_cast<size_t>(m) * num_q_heads + hq) * 256 + (lane << 3);
     const uint4 qv = *reinterpret_cast<const uint4*>(q_ptr);
@@ -2695,13 +2738,12 @@ void qsa_prefill_causal_gqa8_int4_kernel(
         for (int t_base = 0; t_base < seq_len; t_base += 8) {
             const int tok = t_base + warp_id;
             if (tok < seq_len) {
-                const int lpage = tok / page_tokens;
-                const int poff  = tok % page_tokens;
-                const int ppage = page_table[lpage];
-                const size_t base_g =
-                    ((static_cast<size_t>(ppage) * page_tokens + poff) * num_kv_heads + hkv) * 8;
-                load_dequant_vec256_wave32<Grp>(k_pages + base_g, lane, s_k[warp_id]);
-                load_dequant_vec256_wave32<Grp>(v_pages + base_g, lane, s_v[warp_id]);
+                size_t base_g = 0;
+                const Grp* kp = nullptr;
+                const Grp* vp = nullptr;
+                resolve_kv(tok, base_g, kp, vp);
+                load_dequant_vec256_wave32<Grp>(kp + base_g, lane, s_k[warp_id]);
+                load_dequant_vec256_wave32<Grp>(vp + base_g, lane, s_v[warp_id]);
             }
             qsa_lds_barrier();
             const int tile_n = min(8, seq_len - t_base);
@@ -2727,22 +2769,34 @@ void qsa_prefill_causal_gqa8_int4_kernel(
             __shared__ int offsets[512];
             for (int i = threadIdx.x; i < 512; i += 256) {
                 const int cb = sel_m[i];
-                const int t = (page_table[cb >> 2] << 4) + ((cb & 3) << 2);
-                offsets[i] = (t * num_kv_heads + hkv) * 8;
+                int slot = -1;
+                if (stage_bt != nullptr) slot = stage_bt[cb];
+                if (slot >= 0) {
+                    const int row = slot * 4;
+                    offsets[i] = -((row * num_kv_heads + hkv) * 8) - 1;
+                } else {
+                    const int t = (page_table[cb >> 2] << 4) + ((cb & 3) << 2);
+                    offsets[i] = (t * num_kv_heads + hkv) * 8;
+                }
             }
             qsa_lds_barrier();
 
             struct Pair { uint32_t ks, kl, kh, vs, vl, vh; };
             auto fetch = [&](int i) {
-                const int g = offsets[i + (warp_id >> 2)] + (warp_id & 3) * num_kv_heads * 8 + (lane >> 2);
+                const int e = offsets[i + (warp_id >> 2)];
+                const bool stg = e < 0;
+                const int off = stg ? (-e - 1) : e;
+                const int g = off + (warp_id & 3) * num_kv_heads * 8 + (lane >> 2);
                 const int sub = (lane & 3) * 2;
+                const Grp* kb = stg ? k_stage : k_pages;
+                const Grp* vb = stg ? v_stage : v_pages;
                 if constexpr (sizeof(Grp) == sizeof(Int4Group32)) {
-                    const auto* k = reinterpret_cast<const uint16_t*>(k_pages + g);
-                    const auto* v = reinterpret_cast<const uint16_t*>(v_pages + g);
+                    const auto* k = reinterpret_cast<const uint16_t*>(kb + g);
+                    const auto* v = reinterpret_cast<const uint16_t*>(vb + g);
                     return Pair{k[0], k[1 + sub], k[2 + sub], v[0], v[1 + sub], v[2 + sub]};
                 } else {
-                    const auto* k = reinterpret_cast<const uint32_t*>(k_pages + g);
-                    const auto* v = reinterpret_cast<const uint32_t*>(v_pages + g);
+                    const auto* k = reinterpret_cast<const uint32_t*>(kb + g);
+                    const auto* v = reinterpret_cast<const uint32_t*>(vb + g);
                     return Pair{static_cast<uint32_t>(k[0] & 0xFFFFu), k[1 + sub], k[2 + sub],
                                 static_cast<uint32_t>(v[0] & 0xFFFFu), v[1 + sub], v[2 + sub]};
                 }
@@ -2769,13 +2823,12 @@ void qsa_prefill_causal_gqa8_int4_kernel(
                 if (t < seq_len) valid_tok = t;
             }
             if (valid_tok >= 0) {
-                const int lpage = valid_tok / page_tokens;
-                const int poff  = valid_tok % page_tokens;
-                const int ppage = page_table[lpage];
-                const size_t base_g =
-                    ((static_cast<size_t>(ppage) * page_tokens + poff) * num_kv_heads + hkv) * 8;
-                load_dequant_vec256_wave32<Grp>(k_pages + base_g, lane, s_k[warp_id]);
-                load_dequant_vec256_wave32<Grp>(v_pages + base_g, lane, s_v[warp_id]);
+                size_t base_g = 0;
+                const Grp* kp = nullptr;
+                const Grp* vp = nullptr;
+                resolve_kv(valid_tok, base_g, kp, vp);
+                load_dequant_vec256_wave32<Grp>(kp + base_g, lane, s_k[warp_id]);
+                load_dequant_vec256_wave32<Grp>(vp + base_g, lane, s_v[warp_id]);
             }
             qsa_lds_barrier();
             for (int s = 0; s < 2 && (bi + s) < num_sel; ++s) {
@@ -3261,6 +3314,113 @@ void qsa_indexer_score_select_batch_gpu(
     HIP_CHECK(hipGetLastError());
 }
 
+namespace {
+__global__ __launch_bounds__(256)
+void qsa_kv_stage_clear_kernel(int32_t* __restrict__ bt, int n_blocks, int32_t* __restrict__ count) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n_blocks) bt[i] = -1;
+    if (i == 0) *count = 0;
+}
+
+// Claim every KV block the current prefill chunk will read: the dense-prefix blocks
+// (the first <=2051 tokens) once, plus each query's indexer-selected top-512 blocks.
+__global__ __launch_bounds__(256)
+void qsa_kv_stage_claim_kernel(
+    const int32_t* __restrict__ selected_batch,
+    int sel_stride,
+    int block_budget,
+    int compress_ratio,
+    int max_blocks,
+    int start_pos,
+    const QsaStepMeta* __restrict__ step_meta,
+    int M,
+    int32_t* __restrict__ stage_bt,
+    int32_t* __restrict__ stage_list,
+    int32_t* __restrict__ stage_count,
+    int stage_cap)
+{
+    const int sp = step_meta ? step_meta->start_pos : start_pos;
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const int tid = threadIdx.x;
+    auto claim = [&](int cb) {
+        if (cb < 0 || cb >= max_blocks) return;
+        if (atomicCAS(&stage_bt[cb], -1, -2) != -1) return;
+        const int slot = atomicAdd(stage_count, 1);
+        if (slot < stage_cap) {
+            stage_list[slot] = cb;
+            stage_bt[cb] = slot;
+        } else {
+            stage_bt[cb] = -1;  // overflow: kernel falls back to the host mirror for this block
+        }
+    };
+    if (m == 0) {
+        const int dense_tokens = min(sp + M, (block_budget + 1) * compress_ratio - 1);
+        const int max_dense_cb = dense_tokens > 0 ? ((dense_tokens - 1) / compress_ratio) : -1;
+        for (int cb = tid; cb <= max_dense_cb; cb += blockDim.x) claim(cb);
+    }
+    if (selected_batch == nullptr) return;
+    const int seq_len = sp + m + 1;
+    const int complete = seq_len / compress_ratio;
+    if (complete > block_budget) {
+        const int num_sel = block_budget + ((seq_len % compress_ratio) != 0 ? 1 : 0);
+        const int max_valid_cb = (seq_len + compress_ratio - 1) / compress_ratio;
+        const int32_t* sel_m = selected_batch + static_cast<size_t>(m) * sel_stride;
+        for (int i = tid; i < num_sel; i += blockDim.x) {
+            const int cb = sel_m[i];
+            if (cb >= 0 && cb < max_valid_cb) claim(cb);
+        }
+    }
+}
+
+// Copy staged 4-token KV blocks from the pinned host mirror into the VRAM staging pool.
+template <typename Grp>
+__global__ __launch_bounds__(256)
+void qsa_kv_stage_copy_kernel(
+    const int32_t* __restrict__ stage_list,
+    const int32_t* __restrict__ stage_count,
+    const int32_t* __restrict__ page_table,
+    const Grp* __restrict__ host_k,
+    const Grp* __restrict__ host_v,
+    Grp* __restrict__ stage_k,
+    Grp* __restrict__ stage_v,
+    int stage_cap,
+    int page_tokens,
+    int compress_ratio,
+    int num_kv_heads)
+{
+    int total = *stage_count;
+    if (total > stage_cap) total = stage_cap;
+    const int groups_per_token = num_kv_heads * 8;
+    const int groups_per_block = compress_ratio * groups_per_token;
+    const int blocks_per_page = page_tokens / compress_ratio;
+    for (int s = blockIdx.x; s < total; s += gridDim.x) {
+        const int cb = stage_list[s];
+        const int lpage = cb / blocks_per_page;
+        const int b_in_page = cb % blocks_per_page;
+        const int ppage = page_table[lpage];
+        if (ppage < 0) continue;
+        const size_t src_g =
+            (static_cast<size_t>(ppage) * page_tokens + b_in_page * compress_ratio) * groups_per_token;
+        const size_t dst_g = static_cast<size_t>(s) * groups_per_block;
+        const size_t bytes = static_cast<size_t>(groups_per_block) * sizeof(Grp);
+        const uint8_t* sk = reinterpret_cast<const uint8_t*>(host_k + src_g);
+        const uint8_t* sv = reinterpret_cast<const uint8_t*>(host_v + src_g);
+        uint8_t* dk = reinterpret_cast<uint8_t*>(stage_k + dst_g);
+        uint8_t* dv = reinterpret_cast<uint8_t*>(stage_v + dst_g);
+        const int chunks = static_cast<int>(bytes >> 4);
+        for (int i = threadIdx.x; i < chunks; i += blockDim.x) {
+            reinterpret_cast<uint4*>(dk)[i] = reinterpret_cast<const uint4*>(sk)[i];
+            reinterpret_cast<uint4*>(dv)[i] = reinterpret_cast<const uint4*>(sv)[i];
+        }
+        for (int i = (chunks << 4) + threadIdx.x; i < static_cast<int>(bytes); i += blockDim.x) {
+            dk[i] = sk[i];
+            dv[i] = sv[i];
+        }
+    }
+}
+}  // namespace
+
 void qsa_prefill_causal_int4_batch(
     const __half* d_q,
     const __half* d_gate,
@@ -3286,13 +3446,22 @@ void qsa_prefill_causal_int4_batch(
     hipStream_t stream,
     const QsaStepMeta* d_meta,
     int score_stride,
-    bool kv_i8)
+    bool kv_i8,
+    void* d_stage_k,
+    void* d_stage_v,
+    int32_t* d_stage_bt,
+    int32_t* d_stage_list,
+    int32_t* d_stage_count,
+    int stage_cap_blocks,
+    int max_staged_blocks)
 {
     if (M <= 0) return;
     const int block_budget = cfg.indexer_block_budget;
     const int sel_stride = block_budget + 1;
 
     // 1. Always update QSA indexer group-4 compression tail & idx_k_cache for all M tokens!
+    {
+    QProfScope p_idx("qsa_indexer", stream);
     if (has_indexer && d_idx_qk != nullptr && d_idx_tail != nullptr && d_idx_k_cache != nullptr) {
         if (M >= 8) {
             const int max_groups = (M + 3) >> 2;
@@ -3335,28 +3504,67 @@ void qsa_prefill_causal_int4_batch(
         }
     }
 
+    }
+
+    const bool do_stage =
+        d_stage_bt != nullptr && d_stage_k != nullptr && d_stage_v != nullptr &&
+        d_stage_list != nullptr && d_stage_count != nullptr &&
+        stage_cap_blocks > 0 && max_staged_blocks > 0 &&
+        has_indexer && d_selected_blocks_batch != nullptr;
+    if (do_stage) {
+        QProfScope p_stage("qsa_kv_stage", stream);
+        qsa_kv_stage_clear_kernel<<<dim3((max_staged_blocks + 255) / 256), dim3(256), 0, stream>>>(
+            d_stage_bt, max_staged_blocks, d_stage_count);
+        qsa_kv_stage_claim_kernel<<<dim3(M), dim3(256), 0, stream>>>(
+            d_selected_blocks_batch, sel_stride, block_budget, cfg.indexer_compress_ratio,
+            max_staged_blocks, start_pos, d_meta, M,
+            d_stage_bt, d_stage_list, d_stage_count, stage_cap_blocks);
+        const int copy_grid = stage_cap_blocks < 2048 ? stage_cap_blocks : 2048;
+        if (kv_i8) {
+            qsa_kv_stage_copy_kernel<Int8Group32><<<dim3(copy_grid), dim3(256), 0, stream>>>(
+                d_stage_list, d_stage_count, d_page_table,
+                static_cast<const Int8Group32*>(d_k_pages), static_cast<const Int8Group32*>(d_v_pages),
+                static_cast<Int8Group32*>(d_stage_k), static_cast<Int8Group32*>(d_stage_v),
+                stage_cap_blocks, cfg.page_tokens, cfg.indexer_compress_ratio, cfg.num_kv_heads);
+        } else {
+            qsa_kv_stage_copy_kernel<Int4Group32><<<dim3(copy_grid), dim3(256), 0, stream>>>(
+                d_stage_list, d_stage_count, d_page_table,
+                static_cast<const Int4Group32*>(d_k_pages), static_cast<const Int4Group32*>(d_v_pages),
+                static_cast<Int4Group32*>(d_stage_k), static_cast<Int4Group32*>(d_stage_v),
+                stage_cap_blocks, cfg.page_tokens, cfg.indexer_compress_ratio, cfg.num_kv_heads);
+        }
+    }
+
+    {
     const bool use_wmma_dense = (M >= 16) && (cfg.num_q_heads == 16) && (cfg.num_kv_heads == 2);
     auto launch_prefill = [&]<typename Grp>() {
         const Grp* kp = static_cast<const Grp*>(d_k_pages);
         const Grp* vp = static_cast<const Grp*>(d_v_pages);
+        const Grp* ks = do_stage ? static_cast<const Grp*>(d_stage_k) : nullptr;
+        const Grp* vs = do_stage ? static_cast<const Grp*>(d_stage_v) : nullptr;
+        const int32_t* sbt = do_stage ? d_stage_bt : nullptr;
         if (use_wmma_dense) {
+            QProfScope p_dense("qsa_attn_dense", stream);
             qsa_prefill_causal_wmma_int4_kernel<Grp><<<dim3(cfg.num_q_heads >> 1, (M + 15) >> 4), dim3(256), 0, stream>>>(
                 d_q, d_gate, d_page_table, kp, vp,
                 has_indexer && (d_selected_blocks_batch != nullptr),
                 block_budget, start_pos, d_meta, M,
-                cfg.num_q_heads, cfg.num_kv_heads, cfg.page_tokens, d_out);
+                cfg.num_q_heads, cfg.num_kv_heads, cfg.page_tokens, d_out,
+                ks, vs, sbt);
         }
         if (!use_wmma_dense || (has_indexer && d_selected_blocks_batch != nullptr)) {
+            QProfScope p_sparse("qsa_attn_sparse", stream);
             qsa_prefill_causal_gqa8_int4_kernel<Grp><<<dim3(cfg.num_kv_heads, M), dim3(256), 0, stream>>>(
                 d_q, d_gate, d_page_table, kp, vp,
                 (has_indexer ? d_selected_blocks_batch : nullptr),
                 sel_stride, block_budget, start_pos, d_meta,
                 cfg.num_q_heads, cfg.num_kv_heads, cfg.page_tokens, d_out,
-                M, use_wmma_dense);
+                M, use_wmma_dense, ks, vs, sbt);
         }
     };
     if (kv_i8) launch_prefill.template operator()<Int8Group32>();
     else       launch_prefill.template operator()<Int4Group32>();
+    }
     HIP_CHECK(hipGetLastError());
 }
 

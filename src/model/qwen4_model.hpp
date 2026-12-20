@@ -57,6 +57,10 @@ struct Qwen4ModelConfig {
     // every full-attention layer + MTP instead of INT4 (Int4Group32, 18 B).
     // 2x KV bytes (host pinned with --kvmem), removes the 4-bit KV quant error.
     bool kv_int8 = false;
+    // Prefill KV staging (kvmem_host_kv mode): gather the KV blocks selected by the
+    // QSA indexer into a VRAM staging buffer once per layer/chunk so attention reads
+    // VRAM instead of PCIe host memory. Capacity in MiB (0 = disabled).
+    int kv_stage_mb = 0;
 };
 
 struct LinearAttnWeightsGpu {
@@ -578,6 +582,14 @@ private:
     size_t kv_page_bytes_per_layer_ = 0;
     int32_t* d_page_table_ = nullptr;
     int32_t* d_selected_blocks_ = nullptr;  // [kMaxPrefillM * (indexer_block_budget + 1)]
+    // Prefill KV staging buffers (VRAM): resolved 4-token blocks + per-layer staging map.
+    void* d_kv_stage_k_ = nullptr;
+    void* d_kv_stage_v_ = nullptr;
+    int32_t* d_stage_bt_ = nullptr;      // [max_compressed_blocks_ + 8] block -> staging slot (or -1)
+    int32_t* d_stage_list_ = nullptr;    // [kv_stage_cap_blocks_] slot -> block id
+    int32_t* d_stage_count_ = nullptr;   // [4] claimed slot counter
+    int kv_stage_cap_blocks_ = 0;
+    int kv_stage_max_blocks_ = 0;
     float* d_idx_scores_ = nullptr;
     float* d_qsa_split_o_ = nullptr;
     float* d_qsa_split_ml_ = nullptr;
