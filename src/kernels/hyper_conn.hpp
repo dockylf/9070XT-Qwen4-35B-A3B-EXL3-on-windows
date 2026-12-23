@@ -210,7 +210,6 @@ void hc_i8_down_up_mix_fp16(
     const float* d_up_scales,       // [8192]
     const int8_t* d_hc_q,           // [M, 4, 2048] int8
     const float* d_hc_sx,           // [M, 4]
-    const __half* d_hc_normed,      // [M, 4, 2048]
     __half* d_hc_mid,               // [M, 256] scratch (down output)
     int8_t* d_mid_q,                // [M, 256] scratch
     float* d_mid_sx,                // [M] scratch

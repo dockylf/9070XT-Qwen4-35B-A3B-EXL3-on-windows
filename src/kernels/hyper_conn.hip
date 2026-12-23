@@ -1175,9 +1175,9 @@ void hc_norm_and_inject_proj_2k_kernel(
         const float n1 = xf[i * 2 + 1] * inv_rms * (1.0f + wp.y);
         out2[i] = __floats2half2_rn(n0, n1);
     }
-    *reinterpret_cast<uint4*>(hc_normed + group_off) = out_v;
-
-    if (hc_q_out != nullptr) {
+    if (hc_q_out == nullptr) {
+        *reinterpret_cast<uint4*>(hc_normed + group_off) = out_v;
+    } else {
         // Per-(m, g) INT8 quantization of the normalized group for the int8 HC down GEMM.
         __shared__ float s_qamax[8];
         float qf[8];
@@ -2714,7 +2714,8 @@ void hc_up_mix_i8_wmma_kernel(
     const float* __restrict__ up_scales,  // [8192]
     const int8_t* __restrict__ mid_q,     // [M, 256]
     const float* __restrict__ mid_sx,     // [M]
-    const __half* __restrict__ hc_normed, // [M, 4, 2048]
+    const int8_t* __restrict__ hc_q,      // [M, 4, 2048] int8 quantized hc_normed
+    const float* __restrict__ hc_sx,      // [M, 4] per-(row, group) scales
     __half* __restrict__ x_norm_out,      // [M, 2048]
     int M)
 {
@@ -2796,15 +2797,16 @@ void hc_up_mix_i8_wmma_kernel(
 #pragma unroll
             for (int j = 0; j < 2; ++j) {
                 const int m = m_row[j];
-                const uint4 hv = *reinterpret_cast<const uint4*>(
-                    hc_normed + (static_cast<size_t>(m) * 4 + cs) * D + d0 + (ww * 2 + i) * 16 + h * 8);
-                const __half2* h2 = reinterpret_cast<const __half2*>(&hv);
+                const uint2 hv = *reinterpret_cast<const uint2*>(
+                    hc_q + (static_cast<size_t>(m) * 4 + cs) * D + d0 + (ww * 2 + i) * 16 + h * 8);
+                const float hsx = hc_sx[m * 4 + cs];
                 float hn[8];
 #pragma unroll
                 for (int k = 0; k < 4; ++k) {
-                    const float2 p = __half22float2(h2[k]);
-                    hn[2 * k] = p.x;
-                    hn[2 * k + 1] = p.y;
+                    const int b0 = static_cast<int8_t>((hv.x >> (8 * k)) & 0xffu);
+                    const int b1 = static_cast<int8_t>((hv.y >> (8 * k)) & 0xffu);
+                    hn[k] = static_cast<float>(b0) * hsx;
+                    hn[k + 4] = static_cast<float>(b1) * hsx;
                 }
 #pragma unroll
                 for (int t = 0; t < 8; ++t) {
@@ -3050,7 +3052,6 @@ void hc_i8_down_up_mix_fp16(
     const float* d_up_scales,
     const int8_t* d_hc_q,
     const float* d_hc_sx,
-    const __half* d_hc_normed,
     __half* d_hc_mid,
     int8_t* d_mid_q,
     float* d_mid_sx,
@@ -3080,10 +3081,10 @@ void hc_i8_down_up_mix_fp16(
         QProfScope p("hc_up_mix", stream);
         if ((M & 63) == 0) {
             hc_up_mix_i8_wmma_kernel<false><<<up_grid, dim3(256), 0, stream>>>(
-                d_up_u8, d_up_scales, d_mid_q, d_mid_sx, d_hc_normed, d_x_norm_out, M);
+                d_up_u8, d_up_scales, d_mid_q, d_mid_sx, d_hc_q, d_hc_sx, d_x_norm_out, M);
         } else {
             hc_up_mix_i8_wmma_kernel<true><<<up_grid, dim3(256), 0, stream>>>(
-                d_up_u8, d_up_scales, d_mid_q, d_mid_sx, d_hc_normed, d_x_norm_out, M);
+                d_up_u8, d_up_scales, d_mid_q, d_mid_sx, d_hc_q, d_hc_sx, d_x_norm_out, M);
         }
     }
     HIP_CHECK(hipGetLastError());

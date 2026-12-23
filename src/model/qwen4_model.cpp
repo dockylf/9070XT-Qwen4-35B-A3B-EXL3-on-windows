@@ -762,15 +762,12 @@ void Qwen4DecodeEngine::allocate_runtime_buffers() {
         const int u_cap = 1536;
         qsa_union_.bitmap_words = bitmap_words;
         qsa_union_.u_cap = u_cap;
-        qsa_union_.bitmap = gpu_alloc<int32_t>(static_cast<size_t>(num_tiles) * bitmap_words);
-        qsa_union_.prefix = gpu_alloc<int32_t>(static_cast<size_t>(num_tiles) * bitmap_words);
         qsa_union_.blocks = gpu_alloc<int32_t>(static_cast<size_t>(num_tiles) * u_cap);
         qsa_union_.masks = gpu_alloc<uint32_t>(static_cast<size_t>(num_tiles) * u_cap);
         qsa_union_.counts = gpu_alloc<int32_t>(static_cast<size_t>(num_tiles));
         HIP_CHECK(hipMemset(qsa_union_.counts, 0xFF, static_cast<size_t>(num_tiles) * sizeof(int32_t)));
-        std::printf("[QSA-UNION] sparse prefill union scratch: %d tiles, %d bitmap words, u_cap=%d (%.1f MiB VRAM)\n",
-                    num_tiles, bitmap_words, u_cap,
-                    (2.0 * num_tiles * bitmap_words * 4 + (num_tiles * u_cap * 8) + num_tiles * 4) / (1024.0 * 1024.0));
+        std::printf("[QSA-UNION] sparse prefill union scratch: %d tiles, u_cap=%d (%.1f MiB VRAM)\n",
+                    num_tiles, u_cap, (num_tiles * u_cap * 8.0 + num_tiles * 4.0) / (1024.0 * 1024.0));
     }
 }
 
@@ -1850,7 +1847,7 @@ void Qwen4DecodeEngine::run_hc_mix_in(const HyperConnWeightsGpu& hc, int M, hipS
     if (hc_i8) {
         hc_i8_down_up_mix_fp16(hc.input_mix_down_u8, hc.input_mix_down_scales,
                                hc.input_mix_up_u8, hc.input_mix_up_scales,
-                               d_hc_q_, d_hc_sx_, d_hc_normed_, d_hc_mid_,
+                               d_hc_q_, d_hc_sx_, d_hc_mid_,
                                d_hc_mid_q_, d_hc_mid_sx_, d_x_norm_, M, stream);
         return;
     }
@@ -2719,8 +2716,6 @@ void Qwen4DecodeEngine::prefill_chunk_wmma(
     int start_pos, int M, bool use_hip_graph, int slot)
 {
     if (M <= 0) return;
-    const auto chunk_t0 = std::chrono::steady_clock::now();
-    static const bool chunk_time = std::getenv("QWEN4_CHUNK_TIME") != nullptr;
 
     int bucket = -1;
     if (use_hip_graph) {
@@ -2805,27 +2800,6 @@ void Qwen4DecodeEngine::prefill_chunk_wmma(
     if (engram_ != nullptr && engram_consumed_ev_ != nullptr) {
         HIP_CHECK(hipEventRecord(engram_consumed_ev_, compute_stream_));
         engram_consumed_pending_ = true;
-    }
-    if (chunk_time) {
-        HIP_CHECK(hipStreamSynchronize(compute_stream_));
-        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - chunk_t0).count();
-        std::printf("[CHUNK] M=%d start=%d graph=%d: %.1f ms\n", M, start_pos, (int)(bucket >= 0), ms);
-        std::fflush(stdout);
-    }
-    if (std::getenv("QWEN4_UNION_STATS") != nullptr && qsa_union_.counts != nullptr) {
-        HIP_CHECK(hipStreamSynchronize(compute_stream_));
-        const int nt = (M + 15) / 16;
-        std::vector<int32_t> hc(nt);
-        HIP_CHECK(hipMemcpy(hc.data(), qsa_union_.counts, nt * sizeof(int32_t), hipMemcpyDeviceToHost));
-        int u_min = 1 << 30, u_max = 0, u_sum = 0, n_union = 0, n_fallback = 0;
-        for (int i = 0; i < nt; ++i) {
-            if (hc[i] > 0) { u_min = std::min(u_min, hc[i]); u_max = std::max(u_max, hc[i]); u_sum += hc[i]; ++n_union; }
-            else if (hc[i] == -1) ++n_fallback;
-        }
-        std::printf("[QSA-UNION] M=%d start=%d tiles=%d union=%d fallback=%d U avg=%.0f min=%d max=%d\n",
-                    M, start_pos, nt, n_union, n_fallback,
-                    n_union ? (double)u_sum / n_union : 0.0, n_union ? u_min : 0, u_max);
-        std::fflush(stdout);
     }
     qprof_dump_and_clear("prefill_chunk");
 }

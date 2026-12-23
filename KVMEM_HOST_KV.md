@@ -89,22 +89,41 @@ Cost (9070 XT 16 GB, 2.5 bpw, 320K ctx, `--no-vision`):
 Cold prefill on the 3.0 bpw checkpoint (`--no-vision`, one request, graph
 warm, `prefill_tok_s` = prefilled tokens / prefill-only ms):
 
-| KV placement | 5.5k-token prompt | 23.6k-token prompt |
+| KV placement | 5.5k-token prompt | 19.5k-token prompt |
 | --- | ---: | ---: |
-| VRAM int4 KV (`--ctx 65536`) | 4470 tok/s | 4322 tok/s |
-| VRAM int8 KV (`--ctx 65536 --kv-int8`) | 4506 tok/s | 4357 tok/s |
-| host int4 KV (`--ctx 1048576 --kvmem`) | 2231 tok/s | 1809 tok/s |
-| host int8 KV (`--ctx 1048576 --kvmem --kv-int8`) | 1741 tok/s | 1364 tok/s |
+| VRAM int4 KV (`--ctx 65536`) | 7826 tok/s | 6715 tok/s |
+| VRAM int8 KV (`--ctx 65536 --kv-int8`) | 7852 tok/s | 6793 tok/s |
+| host int4 KV (`--ctx 1048576 --kvmem`) | 7815 tok/s | 6636 tok/s |
+| host int8 KV (`--ctx 1048576 --kvmem --kv-int8`) | 7833 tok/s | 6693 tok/s |
 
-So the prefill slowdown at large context comes from QSA sparse attention
-reading past KV (up to 512 selected 4-token blocks per query token) from
-pinned host RAM over PCIe: VRAM KV is ~2.4-3.2x faster. `--kv-int8` adds
-another ~25% prefill / ~8% decode cost over int4 on the host tier (it doubles
-KV bytes over PCIe), while on the VRAM tier int8 and int4 prefill are equal.
-Practical options: keep context small enough for VRAM KV when prefill speed
-matters, or run `--kvmem` (int4 host KV) if the extra KV precision is not
-required. A VRAM hot-page cache for the host tier is the next step for
-long-context prefill.
+(Re-measured after the int8-WMMA prefill work; the earlier host-KV penalty is
+gone because selected KV blocks are staged into the VRAM pool and QKV append
+writes are coalesced 16-byte bursts.)
+
+Prefill now runs the hot matmuls on the RDNA4 int8 WMMA path (`v_wmma_i32_
+16x16x16_iu8`, ~3x the fp16 WMMA rate):
+- Dense EXL3 projections + shared expert: trellis weights are decoded once per
+  call to a fragment-order int8 plane (`src/kernels/exl3_wmma_i8.hip`),
+  activations quantized per row; 128x128 tile.
+- MoE routed experts: gate/up and down experts run a grouped int8 GEMM over
+  per-expert sorted rows (`moe_grouped_i8_kernel`); the int8 quantization is
+  fused into the gather+WHT and SiLU+WHT producers (no fp16 round-trip).
+- Hyper-connections: down/up projections also run int8 WMMA with the fused
+  sigmoid gate + gated stream mix (`hc_up_mix_i8_wmma_kernel`); the per-2048
+  group quantization is fused into the grouped RMSNorm+inject kernel and the
+  quantized normed vector feeds both the down GEMM and the gated mix.
+- QKV preparation: warp-per-head kernel with a precomputed per-token mRoPE
+  cos/sin table and LDS-staged coalesced 16-byte KV page writes.
+- Long-context sparse attention: per-16-query-tile union of the indexer-selected
+  4-token blocks runs the dense 16x16 WMMA kernel over the union with per-query
+  masks (`QWEN4_SPARSE_UNION=0` disables; unions above u_cap=1536 fall back to
+  the per-query scalar kernel).
+
+Set `QWEN4_I8_GEMM=0`, `QWEN4_MOE_I8=0` or `QWEN4_HC_I8=0` to fall back to the
+fp16 WMMA paths for the dense / MoE / HC pieces respectively. QSA sparse
+attention still dominates long-context chunks; the scalar fallback kernel
+(used when a 16-query tile's union exceeds the cap) is issue-bound and is the
+next target.
 
 `--eval` 5/5 correct with int8 KV; default int4 path unchanged (regression
 check 6.46 ms). INT8 doubles KV bytes: without `--kvmem` it fits only to

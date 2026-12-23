@@ -351,6 +351,91 @@ void deltanet_conv1d_update_state_kernel(
 // Grid: num_v_heads (32) blocks (1 per WGP on RX 9070 XT)
 // Block: 64 threads = 2 Wave32s (warp 0 -> a, warp 1 -> b; 64 Wave32s total = 1 per CU!)
 // Reads each weight row ONCE across all M tokens using 16B uint4 loads + RDNA 4 v_dot2_f32_f16.
+
+// GDN in_proj_a/b (K=2048, N=64 combined a+b rows) via direct-global fp16 WMMA:
+// no LDS staging, 4 warps = 2 M-groups (32 rows) x 2 N-groups (32 cols). Replaces
+// the per-head GEMV kernel that re-read x_norm 32 times.
+__global__ __launch_bounds__(128)
+void deltanet_proj_ab_wmma_kernel(
+    const __half* __restrict__ x_norm,   // [M, 2048]
+    const __half* __restrict__ a_w,      // [32, 2048]
+    const __half* __restrict__ b_w,      // [32, 2048]
+    __half* __restrict__ a_out,          // [M, 32]
+    __half* __restrict__ b_out,          // [M, 32]
+    int M)
+{
+    using fp16x8 = _Float16 __attribute__((ext_vector_type(8)));
+    using fp32x8 = float __attribute__((ext_vector_type(8)));
+    constexpr int K = 2048;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int wm = warp >> 1;
+    const int wn = warp & 1;
+    const int m0 = static_cast<int>(blockIdx.x) * 64 + wm * 32;
+    const int n0 = wn * 32;
+    const int lane_lo = lane & 15;
+    const int lane_hi = lane >> 4;
+
+    fp32x8 acc[2][2];
+#pragma unroll
+    for (int im = 0; im < 2; ++im)
+#pragma unroll
+        for (int in = 0; in < 2; ++in) acc[im][in] = fp32x8{0,0,0,0,0,0,0,0};
+
+    // Row pointers are hoisted out of the K loop.
+    const __half* xp[2];
+    const __half* wp[2];
+#pragma unroll
+    for (int im = 0; im < 2; ++im) {
+        const int m = m0 + im * 16 + lane_lo;
+        xp[im] = (m < M) ? (x_norm + static_cast<size_t>(m) * K) : x_norm;
+    }
+#pragma unroll
+    for (int in = 0; in < 2; ++in) {
+        const int n = n0 + in * 16 + lane_lo;
+        wp[in] = (n < 32) ? (a_w + static_cast<size_t>(n) * K)
+                          : (b_w + static_cast<size_t>(n - 32) * K);
+    }
+
+    const bool x_live[2] = {(m0 + lane_lo) < M, (m0 + 16 + lane_lo) < M};
+    for (int ks = 0; ks < K / 16; ++ks) {
+        const int koff = ks * 16 + lane_hi * 8;
+        fp16x8 af[2], bf[2];
+#pragma unroll
+        for (int im = 0; im < 2; ++im) {
+            uint4 v = make_uint4(0u, 0u, 0u, 0u);
+            if (x_live[im]) v = *reinterpret_cast<const uint4*>(xp[im] + koff);
+            af[im] = *reinterpret_cast<const fp16x8*>(&v);
+        }
+#pragma unroll
+        for (int in = 0; in < 2; ++in) {
+            const uint4 v = *reinterpret_cast<const uint4*>(wp[in] + koff);
+            bf[in] = *reinterpret_cast<const fp16x8*>(&v);
+        }
+#pragma unroll
+        for (int im = 0; im < 2; ++im)
+#pragma unroll
+            for (int in = 0; in < 2; ++in)
+                acc[im][in] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(af[im], bf[in], acc[im][in]);
+    }
+
+#pragma unroll
+    for (int im = 0; im < 2; ++im) {
+#pragma unroll
+        for (int in = 0; in < 2; ++in) {
+            const int n = n0 + in * 16 + lane_lo;
+            __half* dst = (n < 32) ? a_out : b_out;
+            const int nc = (n < 32) ? n : (n - 32);
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                const int m = m0 + im * 16 + lane_hi * 8 + t;
+                if (m < M) dst[static_cast<size_t>(m) * 32 + nc] = __float2half_rn(acc[im][in][t]);
+            }
+        }
+    }
+}
+
 template <int TM>
 __global__ __launch_bounds__(64)
 void deltanet_proj_ab_fixed_m_kernel(
@@ -836,6 +921,9 @@ void deltanet_proj_ab_fp16(
     } else if (M == 4) {
         deltanet_proj_ab_fixed_m_kernel<4><<<dim3(num_v_heads), block, 0, stream>>>(
             d_x_norm, d_in_proj_a_w, d_in_proj_b_w, d_a_out, d_b_out, K, num_v_heads);
+    } else if (K == 2048 && num_v_heads == 32) {
+        deltanet_proj_ab_wmma_kernel<<<dim3((M + 63) / 64), dim3(128), 0, stream>>>(
+            d_x_norm, d_in_proj_a_w, d_in_proj_b_w, d_a_out, d_b_out, M);
     } else {
         deltanet_proj_ab_general_m_kernel<<<dim3(num_v_heads, (M + 3) / 4), block, 0, stream>>>(
             d_x_norm, d_in_proj_a_w, d_in_proj_b_w, d_a_out, d_b_out, M, K, num_v_heads);

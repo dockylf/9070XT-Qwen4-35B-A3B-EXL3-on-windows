@@ -2381,8 +2381,9 @@ void moe_grouped_wmma_kernel(
 
     // At 64 rows, two lanes per row each stage both halves of the
     // K=32 tile. Smaller tiles assign one half per group of lanes.
+    constexpr int kSubDiv = (ROWS <= 64) ? (64 / ROWS) : 1;
     const int a_row = tid / (128 / ROWS);
-    const int a_sub = (tid / (64 / ROWS)) & 1;
+    const int a_sub = (tid / kSubDiv) & 1;
     const bool a_valid = (a_row < cnt);
 
     TrellisRaw<BITS> raw_cur0 = load_trellis_raw<BITS>(b_ptr, lane);

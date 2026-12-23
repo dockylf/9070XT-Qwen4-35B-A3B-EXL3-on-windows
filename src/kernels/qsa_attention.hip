@@ -2688,8 +2688,10 @@ void qsa_prefill_causal_wmma_int4_kernel(
     }
 
     __shared__ uint4  s_KV[16][33];      // 16 tokens x 264 halfs (stride 528B -> 0 bank conflicts!) = 8.4 KiB
-    __shared__ float  s_S[2][4][16][17]; // 4 D-warp partial Q@K^T tiles per Q-head (stride 17 -> 0 bank conflicts!) = 8.5 KiB
+    __shared__ __align__(16) float s_S[2][16][17][4]; // [q_sub][row r][token col][d_sub partial]
     __shared__ __half s_P[2][16][24];    // FP16 softmax weights P[16, 16] (stride 48B = 16B aligned) = 1.5 KiB
+    __shared__ __align__(16) float s_exp[2][16];  // exp_old per query row for the current tile
+    __shared__ __align__(16) float s_lsum[2][16]; // final row l_sum (published by d_sub == 0)
 
     const __half* s_kv_h = reinterpret_cast<const __half*>(&s_KV[0][0]);
     for (int t_base = 0; t_base < max_seq; t_base += 16) {
@@ -2719,31 +2721,32 @@ void qsa_prefill_causal_wmma_int4_kernel(
 
         #pragma unroll
         for (int e = 0; e < 8; ++e) {
-            s_S[q_sub][d_sub][lane_hi * 8 + e][lane_lo] = s_part[e];
+            s_S[q_sub][lane_hi * 8 + e][lane_lo][d_sub] = s_part[e];
         }
         qsa_lds_barrier();
 
-        const int tok_c = t_base + lane_lo;
-        #pragma unroll
-        for (int e = 0; e < 8; ++e) {
-            const int r = lane_hi * 8 + e;
-            const int q_pos = start_pos + m_base + r;
-            float score = (s_S[q_sub][0][r][lane_lo] + s_S[q_sub][1][r][lane_lo]) +
-                          (s_S[q_sub][2][r][lane_lo] + s_S[q_sub][3][r][lane_lo]);
-            score *= kScaleLog2E;
-            if (tok_c > q_pos || (m_base + r) >= M) score = -FLT_MAX;
-
-            const float row_max = qsa_halfwarp_max16(score);
-            const float new_max = fmaxf(m_max[e], row_max);
-            const float exp_old = (m_max[e] == -FLT_MAX) ? 0.0f : exp2f(m_max[e] - new_max);
-            const float p_val   = (score == -FLT_MAX) ? 0.0f : exp2f(score - new_max);
-            const float row_sum = qsa_halfwarp_sum16(p_val);
-
-            l_sum[e] = fmaf(l_sum[e], exp_old, row_sum);
-            m_max[e] = new_max;
+        // Only the d_sub == 0 warp per Q-head runs the online softmax; the other
+        // D-warps rescale their accumulators from the published exp_old after the
+        // barrier. Cuts s_S reads and exp2 work 4x (bit-identical numerics).
+        if (d_sub == 0) {
+            const int tok_c = t_base + lane_lo;
             #pragma unroll
-            for (int dt = 0; dt < 4; ++dt) acc[dt][e] *= exp_old;
-            if (d_sub == 0) {
+            for (int e = 0; e < 8; ++e) {
+                const int r = lane_hi * 8 + e;
+                const int q_pos = start_pos + m_base + r;
+                const float4 sp = *reinterpret_cast<const float4*>(&s_S[q_sub][r][lane_lo][0]);
+                float score = ((sp.x + sp.y) + (sp.z + sp.w)) * kScaleLog2E;
+                if (tok_c > q_pos || (m_base + r) >= M) score = -FLT_MAX;
+
+                const float row_max = qsa_halfwarp_max16(score);
+                const float new_max = fmaxf(m_max[e], row_max);
+                const float exp_old = (m_max[e] == -FLT_MAX) ? 0.0f : exp2f(m_max[e] - new_max);
+                const float p_val   = (score == -FLT_MAX) ? 0.0f : exp2f(score - new_max);
+                const float row_sum = qsa_halfwarp_sum16(p_val);
+
+                l_sum[e] = fmaf(l_sum[e], exp_old, row_sum);
+                m_max[e] = new_max;
+                if (lane_lo == 0) s_exp[q_sub][r] = exp_old;
                 s_P[q_sub][r][lane_lo] = __float2half_rn(p_val);
             }
         }
@@ -2764,6 +2767,16 @@ void qsa_prefill_causal_wmma_int4_kernel(
         }
         qsa_lds_barrier();
 
+        {
+            const float4 ea = *reinterpret_cast<const float4*>(&s_exp[q_sub][lane_hi * 8 + 0]);
+            const float4 eb = *reinterpret_cast<const float4*>(&s_exp[q_sub][lane_hi * 8 + 4]);
+            const float ex[8] = {ea.x, ea.y, ea.z, ea.w, eb.x, eb.y, eb.z, eb.w};
+            #pragma unroll
+            for (int e = 0; e < 8; ++e)
+                #pragma unroll
+                for (int dt = 0; dt < 4; ++dt) acc[dt][e] *= ex[e];
+        }
+
         const uint4 pv = *reinterpret_cast<const uint4*>(&s_P[q_sub][lane_lo][lane_hi * 8]);
         const fp16x8_t p_frag = *reinterpret_cast<const fp16x8_t*>(&pv);
         const int t0 = lane_hi * 8;
@@ -2780,11 +2793,17 @@ void qsa_prefill_causal_wmma_int4_kernel(
         qsa_lds_barrier();
     }
 
+    if (d_sub == 0 && lane_lo == 0) {
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) s_lsum[q_sub][lane_hi * 8 + e] = l_sum[e];
+    }
+    qsa_lds_barrier();
     #pragma unroll
     for (int e = 0; e < 8; ++e) {
         const int out_m = m_base + lane_hi * 8 + e;
         if (out_m < M) {
-            const float inv_l = (l_sum[e] > 0.0f) ? (1.0f / l_sum[e]) : 0.0f;
+            const float lsv = s_lsum[q_sub][lane_hi * 8 + e];
+            const float inv_l = (lsv > 0.0f) ? (1.0f / lsv) : 0.0f;
             const size_t row_off = (static_cast<size_t>(out_m) * num_q_heads + hq) * 256;
             #pragma unroll
             for (int dt = 0; dt < 4; ++dt) {
@@ -3067,9 +3086,11 @@ void qsa_prefill_sparse_union_wmma_kernel(
     }
 
     __shared__ uint4  s_KV[16][33];
-    __shared__ float  s_S[2][4][16][17];
+    __shared__ __align__(16) float s_S[2][16][17][4];
     __shared__ __half s_P[2][16][24];
     __shared__ uint8_t s_valid[16][16];
+    __shared__ __align__(16) float s_exp[2][16];
+    __shared__ __align__(16) float s_lsum[2][16];
 
     const __half* s_kv_h = reinterpret_cast<const __half*>(&s_KV[0][0]);
     for (int it = 0; it < U; it += 4) {
@@ -3119,29 +3140,27 @@ void qsa_prefill_sparse_union_wmma_kernel(
 
         #pragma unroll
         for (int e = 0; e < 8; ++e) {
-            s_S[q_sub][d_sub][lane_hi * 8 + e][lane_lo] = s_part[e];
+            s_S[q_sub][lane_hi * 8 + e][lane_lo][d_sub] = s_part[e];
         }
         qsa_lds_barrier();
 
-        #pragma unroll
-        for (int e = 0; e < 8; ++e) {
-            const int r = lane_hi * 8 + e;
-            float score = (s_S[q_sub][0][r][lane_lo] + s_S[q_sub][1][r][lane_lo]) +
-                          (s_S[q_sub][2][r][lane_lo] + s_S[q_sub][3][r][lane_lo]);
-            score *= kScaleLog2E;
-            if (!s_valid[r][lane_lo] || (m_base + r) >= M) score = -FLT_MAX;
-
-            const float row_max = qsa_halfwarp_max16(score);
-            const float new_max = fmaxf(m_max[e], row_max);
-            const float exp_old = (m_max[e] == -FLT_MAX) ? 0.0f : exp2f(m_max[e] - new_max);
-            const float p_val   = (score == -FLT_MAX) ? 0.0f : exp2f(score - new_max);
-            const float row_sum = qsa_halfwarp_sum16(p_val);
-
-            l_sum[e] = fmaf(l_sum[e], exp_old, row_sum);
-            m_max[e] = new_max;
+        if (d_sub == 0) {
             #pragma unroll
-            for (int dt = 0; dt < 4; ++dt) acc[dt][e] *= exp_old;
-            if (d_sub == 0) {
+            for (int e = 0; e < 8; ++e) {
+                const int r = lane_hi * 8 + e;
+                const float4 sp = *reinterpret_cast<const float4*>(&s_S[q_sub][r][lane_lo][0]);
+                float score = ((sp.x + sp.y) + (sp.z + sp.w)) * kScaleLog2E;
+                if (!s_valid[r][lane_lo] || (m_base + r) >= M) score = -FLT_MAX;
+
+                const float row_max = qsa_halfwarp_max16(score);
+                const float new_max = fmaxf(m_max[e], row_max);
+                const float exp_old = (m_max[e] == -FLT_MAX) ? 0.0f : exp2f(m_max[e] - new_max);
+                const float p_val   = (score == -FLT_MAX) ? 0.0f : exp2f(score - new_max);
+                const float row_sum = qsa_halfwarp_sum16(p_val);
+
+                l_sum[e] = fmaf(l_sum[e], exp_old, row_sum);
+                m_max[e] = new_max;
+                if (lane_lo == 0) s_exp[q_sub][r] = exp_old;
                 s_P[q_sub][r][lane_lo] = __float2half_rn(p_val);
             }
         }
@@ -3166,6 +3185,16 @@ void qsa_prefill_sparse_union_wmma_kernel(
         }
         qsa_lds_barrier();
 
+        {
+            const float4 ea = *reinterpret_cast<const float4*>(&s_exp[q_sub][lane_hi * 8 + 0]);
+            const float4 eb = *reinterpret_cast<const float4*>(&s_exp[q_sub][lane_hi * 8 + 4]);
+            const float ex[8] = {ea.x, ea.y, ea.z, ea.w, eb.x, eb.y, eb.z, eb.w};
+            #pragma unroll
+            for (int e = 0; e < 8; ++e)
+                #pragma unroll
+                for (int dt = 0; dt < 4; ++dt) acc[dt][e] *= ex[e];
+        }
+
         const uint4 pv = *reinterpret_cast<const uint4*>(&s_P[q_sub][lane_lo][lane_hi * 8]);
         const fp16x8_t p_frag = *reinterpret_cast<const fp16x8_t*>(&pv);
         const int t0 = lane_hi * 8;
@@ -3182,11 +3211,17 @@ void qsa_prefill_sparse_union_wmma_kernel(
         qsa_lds_barrier();
     }
 
+    if (d_sub == 0 && lane_lo == 0) {
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) s_lsum[q_sub][lane_hi * 8 + e] = l_sum[e];
+    }
+    qsa_lds_barrier();
     #pragma unroll
     for (int e = 0; e < 8; ++e) {
         const int out_m = m_base + lane_hi * 8 + e;
         if (out_m < M) {
-            const float inv_l = (l_sum[e] > 0.0f) ? (1.0f / l_sum[e]) : 0.0f;
+            const float lsv = s_lsum[q_sub][lane_hi * 8 + e];
+            const float inv_l = (lsv > 0.0f) ? (1.0f / lsv) : 0.0f;
             const size_t row_off = (static_cast<size_t>(out_m) * num_q_heads + hq) * 256;
             #pragma unroll
             for (int dt = 0; dt < 4; ++dt) {
@@ -4207,7 +4242,6 @@ void qsa_prefill_causal_int4_batch(
                                        (std::atoi(std::getenv("QWEN4_SPARSE_UNION")) == 0);
     const bool use_union = !union_disabled && use_wmma_dense && has_indexer &&
         d_selected_blocks_batch != nullptr && union_scratch != nullptr &&
-        union_scratch->bitmap != nullptr && union_scratch->prefix != nullptr &&
         union_scratch->blocks != nullptr && union_scratch->masks != nullptr &&
         union_scratch->counts != nullptr && union_scratch->bitmap_words > 0 &&
         union_scratch->u_cap > 0;
@@ -4231,7 +4265,7 @@ void qsa_prefill_causal_int4_batch(
             QProfScope p_ub("qsa_union_build", stream);
             qsa_union_build_kernel<<<dim3(num_tiles), dim3(256), 0, stream>>>(
                 d_selected_blocks_batch, sel_stride, block_budget, start_pos, d_meta, M,
-                union_scratch->bitmap, union_scratch->prefix, union_scratch->blocks,
+                nullptr, nullptr, union_scratch->blocks,
                 union_scratch->masks, union_scratch->counts, union_scratch->bitmap_words,
                 union_scratch->u_cap, num_tiles);
             QProfScope p_union("qsa_attn_union", stream);

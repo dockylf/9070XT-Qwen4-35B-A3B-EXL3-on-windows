@@ -229,8 +229,6 @@ void qsa_prep_qkv_append_fused_fp16(
 // Scratch for the sparse-union prefill attention path: per-16-query-tile union of
 // the indexer-selected 4-token KV blocks, with a 16-bit per-query membership mask.
 struct QsaSparseUnionScratch {
-    int32_t* bitmap = nullptr;   // [num_tiles * bitmap_words]
-    int32_t* prefix = nullptr;   // [num_tiles * bitmap_words]
     int32_t* blocks = nullptr;   // [num_tiles * u_cap]
     uint32_t* masks = nullptr;   // [num_tiles * u_cap]
     int32_t* counts = nullptr;   // [num_tiles]
