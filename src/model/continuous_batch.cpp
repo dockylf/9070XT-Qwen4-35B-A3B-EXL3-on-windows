@@ -7,6 +7,11 @@
 namespace qwen4 {
 
 namespace {
+double steady_ms_now() {
+    using namespace std::chrono;
+    return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
+}
+
 bool uses_penalties(const SamplingParams& p) {
     return p.presence_penalty != 0.0f || p.repetition_penalty != 1.0f;
 }
@@ -76,6 +81,95 @@ void Qwen4DecodeEngine::decode_independent(BatchLane* lanes, int M) {
     HIP_CHECK(hipStreamSynchronize(compute_stream_));
 }
 
+void Qwen4DecodeEngine::live_lane_register(uint64_t id, uint64_t prompt_tokens) {
+    std::lock_guard<std::mutex> lk(live_lanes_mu_);
+    ConcurrentSlotLive s;
+    s.id = id;
+    s.state = 0;
+    s.prompt_tokens = prompt_tokens;
+    s.context_tokens = prompt_tokens;
+    s.admitted_ms = steady_ms_now();
+    live_lanes_.push_back(s);
+}
+
+void Qwen4DecodeEngine::live_lane_token(uint64_t id) {
+    const double now = steady_ms_now();
+    std::lock_guard<std::mutex> lk(live_lanes_mu_);
+    for (auto& s : live_lanes_) {
+        if (s.id != id) continue;
+        ++s.generated_tokens;
+        if (s.state == 0) {
+            // First token: the prefill just finished; generate_impl stored its
+            // exact prefill tokens/ms into the engine atomics before emitting.
+            s.state = 1;
+            s.first_tok_ms = now;
+            const uint64_t pft = last_prefill_tokens_.load(std::memory_order_relaxed);
+            const double pms = last_prefill_ms_.load(std::memory_order_relaxed);
+            s.prefill_total = pft;
+            s.prefill_done = pft;
+            s.prefill_ms = pms;
+            s.prefill_tok_s = (pft >= 16 && pms > 0.0)
+                ? (1000.0 * static_cast<double>(pft) / pms) : 0.0;
+            s.ttft_ms = (now > s.admitted_ms) ? (now - s.admitted_ms) : 0.0;
+        } else {
+            s.prefill_done = s.prefill_total;
+            s.decode_ms = (now > s.first_tok_ms) ? (now - s.first_tok_ms) : 0.0;
+            s.decode_tok_s = (s.generated_tokens > 1 && s.decode_ms > 0.0)
+                ? (1000.0 * static_cast<double>(s.generated_tokens - 1) / s.decode_ms) : 0.0;
+        }
+        s.context_tokens = s.prompt_tokens + s.generated_tokens;
+        s.elapsed_ms = (now > s.admitted_ms) ? (now - s.admitted_ms) : 0.0;
+        break;
+    }
+}
+
+void Qwen4DecodeEngine::live_lane_remove(uint64_t id) {
+    std::lock_guard<std::mutex> lk(live_lanes_mu_);
+    for (auto it = live_lanes_.begin(); it != live_lanes_.end(); ++it) {
+        if (it->id == id) {
+            live_lanes_.erase(it);
+            return;
+        }
+    }
+}
+
+Qwen4DecodeEngine::ConcurrencyLiveInfo Qwen4DecodeEngine::concurrency_live_info() const {
+    ConcurrencyLiveInfo info;
+    info.continuous = cfg_.max_decode_batch > 1;
+    info.max_slots = std::max(1, cfg_.max_decode_batch);
+    {
+        std::lock_guard<std::mutex> lk(live_lanes_mu_);
+        info.slots = live_lanes_;
+    }
+    const double now = steady_ms_now();
+    bool have_prefill = false;
+    PrefillLiveInfo pl;
+    for (auto& s : info.slots) {
+        s.elapsed_ms = (now > s.admitted_ms) ? (now - s.admitted_ms) : 0.0;
+        if (s.state == 0) {
+            // Only one request prefills at a time (the one currently being
+            // admitted); attach the engine's live prefill progress to it.
+            if (!have_prefill) {
+                pl = prefill_live_info();
+                have_prefill = true;
+            }
+            if (pl.active) {
+                s.prefill_total = pl.total_tokens;
+                s.prefill_done = pl.done_tokens;
+                s.prefill_ms = pl.elapsed_ms;
+                s.prefill_tok_s = (pl.done_tokens >= 16 && pl.elapsed_ms >= 50.0)
+                    ? (1000.0 * static_cast<double>(pl.done_tokens) / pl.elapsed_ms) : 0.0;
+                s.context_tokens = s.prompt_tokens;
+            }
+            ++info.prefill_slots;
+        } else {
+            ++info.decode_slots;
+        }
+    }
+    info.active_slots = static_cast<int>(info.slots.size());
+    return info;
+}
+
 void Qwen4DecodeEngine::generate_continuous(const TakeGeneration& take) {
     if (cfg_.max_decode_batch <= 1) throw std::logic_error("Continuous decode is disabled");
     std::array<BatchLane, kMaxDecodeM> lanes;
@@ -108,8 +202,17 @@ void Qwen4DecodeEngine::generate_continuous(const TakeGeneration& take) {
             if (!job.options.visual_spans.empty() || !job.options.use_hip_graph) {
                 throw std::invalid_argument("Continuous decode requires text and HIP graphs");
             }
-            lane.generated = generate_impl(job.prompt, job.options, job.on_token, &lane);
+            lane.live_id = ++live_lane_seq_;
+            live_lane_register(lane.live_id, job.prompt.size());
+            const uint64_t lid = lane.live_id;
+            auto token_cb = [this, lid, cb = job.on_token](int32_t tok) {
+                live_lane_token(lid);
+                if (cb) cb(tok);
+            };
+            lane.generated = generate_impl(job.prompt, job.options, token_cb, &lane);
             if (!lane.reserved_pages) {
+                live_lane_remove(lane.live_id);
+                lane.live_id = 0;
                 lane.job->result.set_value(std::move(lane.generated));
                 lane.job.reset();
                 return;
@@ -123,6 +226,10 @@ void Qwen4DecodeEngine::generate_continuous(const TakeGeneration& take) {
             available -= lane.reserved_pages;
             ++active;
         } catch (...) {
+            if (lane.live_id) {
+                live_lane_remove(lane.live_id);
+                lane.live_id = 0;
+            }
             prefix_cache_.invalidate_live_state();
             prefix_cache_.release_pages(lane.pages);
             lane.job->result.set_exception(std::current_exception());
@@ -132,6 +239,10 @@ void Qwen4DecodeEngine::generate_continuous(const TakeGeneration& take) {
 
     auto finish = [&](int i, std::exception_ptr error) {
         auto& lane = lanes[i];
+        if (lane.live_id) {
+            live_lane_remove(lane.live_id);
+            lane.live_id = 0;
+        }
         auto& out = lane.generated;
         const auto elapsed = std::chrono::steady_clock::now() - lane.started;
         out.total_ms = std::chrono::duration<double, std::milli>(elapsed).count();
@@ -185,6 +296,7 @@ void Qwen4DecodeEngine::generate_continuous(const TakeGeneration& take) {
                         ++lane.pos;
                         lane.generated.tokens.push_back(id);
                         if (width > 1) ++lane.generated.batched_decode_tokens;
+                        live_lane_token(lane.live_id);
                         if (job.on_token) job.on_token(id);
                         if (static_cast<int>(lane.generated.tokens.size()) < opts.max_new_tokens &&
                             !(opts.should_abort && opts.should_abort())) continue;

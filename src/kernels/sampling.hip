@@ -1260,4 +1260,17 @@ void spec_verify_batch_fp16(
     HIP_CHECK(hipGetLastError());
 }
 
+__global__ void live_prefill_progress_kernel(int32_t* host_word, int32_t value) {
+    if (host_word != nullptr) {
+        *reinterpret_cast<volatile int32_t*>(host_word) = value;
+        __threadfence_system();
+    }
+}
+
+void live_prefill_progress_mark(int32_t* host_word, int32_t value, hipStream_t stream) {
+    if (host_word == nullptr) return;
+    live_prefill_progress_kernel<<<dim3(1), dim3(1), 0, stream>>>(host_word, value);
+    HIP_CHECK(hipGetLastError());
+}
+
 }  // namespace qwen4

@@ -222,6 +222,7 @@ void Qwen4DecodeEngine::free_all() {
     if (compute_stream_) { (void)hipStreamDestroy(compute_stream_); compute_stream_ = nullptr; }
     if (dma_stream_) { (void)hipStreamDestroy(dma_stream_); dma_stream_ = nullptr; }
     if (h_pinned_out_tok_) { (void)hipHostFree(h_pinned_out_tok_); h_pinned_out_tok_ = nullptr; }
+    if (h_prefill_live_done_) { (void)hipHostFree(h_prefill_live_done_); h_prefill_live_done_ = nullptr; }
     if (h_pinned_samp_meta_) { (void)hipHostFree(h_pinned_samp_meta_); h_pinned_samp_meta_ = nullptr; }
     if (h_pinned_draft_dists_) { (void)hipHostFree(h_pinned_draft_dists_); h_pinned_draft_dists_ = nullptr; }
     if (h_pinned_verify_res_) { (void)hipHostFree(h_pinned_verify_res_); h_pinned_verify_res_ = nullptr; }
@@ -521,6 +522,8 @@ void Qwen4DecodeEngine::allocate_runtime_buffers() {
     d_draft_dists_ = gpu_alloc<SpecDraftDist>(3);
     d_verify_res_  = gpu_alloc<SpecVerifyResult>(1);
     HIP_CHECK(hipHostMalloc(&h_pinned_out_tok_, DM * sizeof(int32_t), hipHostMallocDefault));
+    HIP_CHECK(hipHostMalloc(&h_prefill_live_done_, sizeof(int32_t), hipHostMallocDefault));
+    h_prefill_live_done_[0] = 0;
     HIP_CHECK(hipHostMalloc(&h_pinned_samp_meta_, width * sizeof(SamplingStepMeta), hipHostMallocDefault));
     HIP_CHECK(hipHostMalloc(&h_pinned_draft_dists_, 3 * sizeof(SpecDraftDist), hipHostMallocDefault));
     HIP_CHECK(hipHostMalloc(&h_pinned_verify_res_, sizeof(SpecVerifyResult), hipHostMallocDefault));
@@ -2824,6 +2827,13 @@ Qwen4DecodeEngine::PrefillLiveInfo Qwen4DecodeEngine::prefill_live_info() const 
     info.active = prefill_live_active_.load(std::memory_order_acquire) != 0;
     info.total_tokens = prefill_live_total_.load(std::memory_order_relaxed);
     info.done_tokens = prefill_live_done_.load(std::memory_order_relaxed);
+    if (h_prefill_live_done_ != nullptr) {
+        // True GPU completion (updated by marker kernels), not CPU launch progress.
+        const int32_t gpu_done = *reinterpret_cast<volatile const int32_t*>(h_prefill_live_done_);
+        if (gpu_done >= 0 && static_cast<uint64_t>(gpu_done) <= info.total_tokens) {
+            info.done_tokens = static_cast<uint64_t>(gpu_done);
+        }
+    }
     const uint64_t start_ns = prefill_live_start_ns_.load(std::memory_order_relaxed);
     if (info.active && start_ns != 0) {
         const uint64_t now_ns = prefill_now_ns();
@@ -3062,12 +3072,17 @@ GenerateResult Qwen4DecodeEngine::generate_impl(
             exec_ids.size() > start_pos ? static_cast<uint64_t>(exec_ids.size() - start_pos) : 0,
             std::memory_order_relaxed);
         prefill_live_done_.store(0, std::memory_order_relaxed);
+        if (h_prefill_live_done_ != nullptr) {
+            *reinterpret_cast<volatile int32_t*>(h_prefill_live_done_) = 0;
+        }
         prefill_live_start_ns_.store(prefill_now_ns(), std::memory_order_release);
         PrefillLiveGuard prefill_live_guard(prefill_live_active_);
         auto publish_prefill_done = [&](size_t done_pos) {
-            prefill_live_done_.store(
-                done_pos > start_pos ? static_cast<uint64_t>(done_pos - start_pos) : 0,
-                std::memory_order_relaxed);
+            const uint64_t done = done_pos > start_pos ? static_cast<uint64_t>(done_pos - start_pos) : 0;
+            prefill_live_done_.store(done, std::memory_order_relaxed);
+            // GPU-side marker: completes after the chunk's kernels actually finish,
+            // so /stats reports true GPU prefill progress and speed.
+            live_prefill_progress_mark(h_prefill_live_done_, static_cast<int32_t>(done), compute_stream_);
         };
         // Build sorted checkpoint schedule strictly in (start_pos, exec_ids.size())
         struct CpItem {

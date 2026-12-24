@@ -171,4 +171,9 @@ void spec_verify_batch_fp16(
     float* d_stage_vals = nullptr,
     int32_t* d_stage_ids = nullptr);
 
+// GPU-side live progress marker: a 1-thread kernel writes `value` into a
+// device-accessible pinned host word once all prior work on `stream` finishes.
+// Lets the dashboard poll true GPU prefill completion instead of CPU launch time.
+void live_prefill_progress_mark(int32_t* host_word, int32_t value, hipStream_t stream = nullptr);
+
 }  // namespace qwen4

@@ -24,6 +24,7 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -283,6 +284,35 @@ public:
         double elapsed_ms = 0.0;
     };
     PrefillLiveInfo prefill_live_info() const;
+    // Live per-request telemetry for continuous batching (multi-concurrency):
+    // one entry per active slot (prefill or decode), with that request's own
+    // prefill and decode speeds. In-flight state is updated by the worker thread.
+    struct ConcurrentSlotLive {
+        uint64_t id = 0;
+        int state = 0;               // 0 = prefill, 1 = decode
+        uint64_t prompt_tokens = 0;
+        uint64_t prefill_total = 0;  // uncached tokens needing prefill
+        uint64_t prefill_done = 0;
+        uint64_t generated_tokens = 0;
+        uint64_t context_tokens = 0;
+        double prefill_ms = 0.0;
+        double prefill_tok_s = 0.0;
+        double ttft_ms = 0.0;
+        double decode_ms = 0.0;
+        double decode_tok_s = 0.0;
+        double elapsed_ms = 0.0;
+        double admitted_ms = 0.0;    // internal steady-clock timestamps (ms)
+        double first_tok_ms = 0.0;
+    };
+    struct ConcurrencyLiveInfo {
+        bool continuous = false;
+        int max_slots = 1;
+        int active_slots = 0;
+        int prefill_slots = 0;
+        int decode_slots = 0;
+        std::vector<ConcurrentSlotLive> slots;
+    };
+    ConcurrencyLiveInfo concurrency_live_info() const;
     uint64_t last_prefill_tokens() const { return last_prefill_tokens_.load(std::memory_order_relaxed); }
     double last_prefill_ms() const { return last_prefill_ms_.load(std::memory_order_relaxed); }
     void reset_ngram_draft_cache();
@@ -311,7 +341,15 @@ private:
         int pos = 0;
         int32_t prev2 = 0, prev1 = 0;
         uint64_t rng_step = 0;
+        uint64_t live_id = 0;               // continuous-batching live telemetry slot
     };
+    // Per-lane live telemetry registry (guarded by live_lanes_mu_).
+    void live_lane_register(uint64_t id, uint64_t prompt_tokens);
+    void live_lane_token(uint64_t id);
+    void live_lane_remove(uint64_t id);
+    mutable std::mutex live_lanes_mu_;
+    std::vector<ConcurrentSlotLive> live_lanes_;
+    uint64_t live_lane_seq_ = 0;
     GenerateResult generate_impl(const std::vector<int32_t>& prompt_ids,
                                  const GenerateOptions& opts,
                                  const std::function<void(int32_t)>& on_token,
@@ -460,6 +498,9 @@ private:
     std::atomic<uint64_t> prefill_live_done_{0};
     std::atomic<uint64_t> prefill_live_total_{0};
     std::atomic<uint64_t> prefill_live_start_ns_{0};
+    // Pinned host word updated by a 1-thread GPU marker after each prefill chunk
+    // completes (true GPU progress for live prefill speed).
+    int32_t* h_prefill_live_done_ = nullptr;
     std::atomic<int> prefill_live_active_{0};
     std::atomic<uint64_t> last_prefill_tokens_{0};
     std::atomic<double> last_prefill_ms_{0.0};

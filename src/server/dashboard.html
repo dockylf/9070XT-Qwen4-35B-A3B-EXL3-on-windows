@@ -106,6 +106,26 @@
   .spark{margin-top:auto;padding-top:10px;position:relative;z-index:1}
   .spark canvas{display:block;width:100%;height:58px}
 
+  .card.wide{grid-column:1/-1;min-height:0}
+  .conc-top{display:flex;gap:20px;align-items:flex-start;flex-wrap:wrap;position:relative;z-index:1}
+  .conc-main{flex:0 0 290px;min-width:0}
+  .conc-main .sub{margin-top:10px;min-height:0}
+  .conc-side{flex:1 1 300px;min-width:230px;display:flex;flex-direction:column;justify-content:space-between;gap:6px}
+  .conc-side .spark{margin-top:0;padding-top:0}
+  .slot-wrap{margin-top:14px;overflow-x:auto;position:relative;z-index:1}
+  .slot-table{width:100%;border-collapse:collapse;font-size:12.5px;font-variant-numeric:tabular-nums;white-space:nowrap}
+  .slot-table th{text-align:left;font-weight:500;color:var(--dimmer);font-size:11px;letter-spacing:.06em;padding:0 10px 7px;border-bottom:1px solid var(--line)}
+  .slot-table th.num,.slot-table td.num{text-align:right}
+  .slot-table td{padding:8px 10px;border-bottom:1px solid rgba(148,163,184,.08);color:#cbd5e1}
+  .slot-table tbody tr:last-child td{border-bottom:0}
+  .slot-table .idx{color:var(--dim);font-weight:600}
+  .slot-table .speed{font-weight:650;color:#f1f5f9}
+  .slot-table .dim{color:var(--dimmer)}
+  .pbadge{display:inline-block;font-size:10.5px;line-height:1;padding:4px 7px;border-radius:999px;letter-spacing:.06em;font-weight:600}
+  .pbadge.pre{color:#7dd3fc;background:rgba(56,189,248,.12);border:1px solid rgba(56,189,248,.35)}
+  .pbadge.dec{color:#c4b5fd;background:rgba(167,139,250,.12);border:1px solid rgba(167,139,250,.35)}
+  .slot-empty{padding:12px 10px 2px;color:var(--dimmer);font-size:12.5px;text-align:center}
+
   .foot{margin-top:18px;padding-top:12px;border-top:1px solid var(--line);font-size:11.5px;color:var(--dimmer);
     display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;line-height:1.6}
 </style>
@@ -135,6 +155,38 @@
   </div>
 
   <main class="grid" id="grid">
+
+    <!-- 0. Concurrency / per-slot speeds -->
+    <section class="card wide" data-src="server" style="--acc:#2dd4bf;--acc2:#14b8a6;--glow:rgba(45,212,191,.18)">
+      <div class="card-head">
+        <div class="card-title">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 3 7.5 12 12l9-4.5L12 3z"/><path d="M3 12l9 4.5 9-4.5"/><path d="M3 16.5 12 21l9-4.5"/></svg>
+          <span>并发请求 · 每路速度</span>
+        </div>
+        <span class="chip" id="chip-conc">空闲</span>
+      </div>
+      <div class="conc-top">
+        <div class="conc-main">
+          <div class="big"><span class="value" id="v-conc">0</span><span class="unit" id="u-conc">/ 1 槽</span></div>
+          <div class="sub" id="s-conc">当前没有活动请求</div>
+        </div>
+        <div class="conc-side">
+          <div class="spark"><canvas id="c-conc"></canvas></div>
+          <div class="bar-label"><span>活动并发数（最近 120 秒）</span><span class="legend"><i style="background:#2dd4bf"></i>活动并发</span></div>
+        </div>
+      </div>
+      <div class="slot-wrap">
+        <table class="slot-table" id="slot-table">
+          <thead><tr>
+            <th>#</th><th>状态</th><th class="num">提示 tok</th><th>预填进度</th>
+            <th class="num">Prefill tok/s</th><th class="num">已生成 tok</th>
+            <th class="num">Decode tok/s</th><th class="num">上下文 tok</th>
+          </tr></thead>
+          <tbody id="slot-body"></tbody>
+        </table>
+        <div class="slot-empty" id="slot-empty">当前没有活动请求 · 开启 --continuous-batch 后，多路并发时这里逐路显示 prefill / decode 速度</div>
+      </div>
+    </section>
 
     <!-- 1. Prefill speed -->
     <section class="card" data-src="server" style="--acc:#38bdf8;--acc2:#0ea5e9;--glow:rgba(56,189,248,.20)">
@@ -246,7 +298,7 @@
   </main>
 
   <footer class="foot">
-    <span>数据源：qwen4_server 内置遥测（速度、上下文、显存）· AMD ADL PMLog（独显/CPU/核显功耗、温度、风扇）· GlobalMemoryStatusEx（内存）</span>
+    <span>数据源：qwen4_server 内置遥测（速度、并发、上下文、显存）· AMD ADL PMLog（独显/CPU/核显功耗、温度、风扇）· GlobalMemoryStatusEx（内存）</span>
     <span>自动刷新 · 每 <b id="foot-interval">1.0</b> 秒</span>
   </footer>
 </div>
@@ -257,12 +309,12 @@
 
   var MAX_POINTS = 120;
   var HIST = {
-    prefill: [], decode: [],
+    prefill: [], decode: [], conc: [],
     dgpu: [], cpu: [], igpu: [],
     ram: [], vram: [], ctx: []
   };
   var COLORS = {
-    prefill: '#38bdf8', decode: '#a78bfa',
+    prefill: '#38bdf8', decode: '#a78bfa', conc: '#2dd4bf',
     dgpu: '#fb7185', cpu: '#f59e0b', igpu: '#38bdf8',
     ram: '#34d399', vram: '#fbbf24', ctx: '#f472b6'
   };
@@ -383,6 +435,7 @@
   }
 
   function redraw() {
+    drawSpark('c-conc', [{ data: HIST.conc, color: COLORS.conc, fill: true }]);
     drawSpark('c-prefill', [{ data: HIST.prefill, color: COLORS.prefill, fill: true }]);
     drawSpark('c-decode', [{ data: HIST.decode, color: COLORS.decode, fill: true }]);
     drawSpark('c-power', [
@@ -519,6 +572,8 @@
       setHTML('s-decode', '等待请求…');
     }
 
+    applyConcurrency(d);
+
     /* ---- Context usage ---- */
     var cap = Number(d.ctx_capacity) || 0;
     var ctx = Number(d.ctx_tokens) || 0;
@@ -533,6 +588,101 @@
       setBar('bar-ctx', d.ctx_pct);
       setText('lbl-ctx', num(d.ctx_pct, 1) + '% · 上限 ' + int(cap) + ' tok');
     }
+  }
+
+  function applyConcurrency(d) {
+    var maxC = Number(d.max_concurrent) || 1;
+    var dec = Number(d.decode_slots) || 0;
+    var pre = Number(d.prefill_slots) || 0;
+    var queued = Number(d.queued_requests) || 0;
+    var continuous = d.concurrency_mode === 'continuous';
+    var slots = Array.isArray(d.slots) ? d.slots : [];
+    var active = slots.length;
+    push('conc', active);
+    setText('v-conc', String(active));
+    setText('u-conc', '/ ' + maxC + ' 槽');
+
+    var totalDec = 0, preRate = 0;
+    for (var i = 0; i < slots.length; ++i) {
+      var sl = slots[i];
+      if (sl.phase === 'decode') totalDec += Number(sl.decode_tok_s) || 0;
+      else preRate = Math.max(preRate, Number(sl.prefill_tok_s) || 0);
+    }
+    if (active > 0) {
+      var ct = [];
+      if (pre > 0) ct.push('PREFILL ×' + pre);
+      if (dec > 0) ct.push('DECODE ×' + dec);
+      setChip('chip-conc', ct.join(' · '), 'live');
+      var line = 'DECODE <b>' + dec + '</b> 路 · PREFILL <b>' + pre + '</b> 路 · 排队 <b>' + queued +
+        '</b> · 并发上限 <b>' + maxC + '</b>';
+      if (totalDec > 0) line += '<br>合计 decode <b>' + num(totalDec, 1) + '</b> tok/s';
+      if (preRate > 0) line += ' · 当前 prefill <b>' + num(preRate, 0) + '</b> tok/s';
+      setHTML('s-conc', line);
+    } else if (queued > 0) {
+      setChip('chip-conc', '排队 ' + queued, '');
+      setHTML('s-conc', '<b>' + queued + '</b> 个请求排队等待调度 · 并发上限 <b>' + maxC + '</b>');
+    } else {
+      setChip('chip-conc', continuous ? '空闲 · 上限 ' + maxC : '空闲', '');
+      setHTML('s-conc', continuous
+        ? '当前没有活动请求 · 多路并发已开启（上限 <b>' + maxC + '</b> 路）'
+        : '当前没有活动请求 · 单路模式');
+    }
+
+    var table = $('slot-table'), empty = $('slot-empty'), body = $('slot-body');
+    if (!body) return;
+    if (!slots.length) {
+      body.innerHTML = '';
+      if (table) table.style.display = 'none';
+      if (empty) empty.style.display = '';
+      return;
+    }
+    if (table) table.style.display = '';
+    if (empty) empty.style.display = 'none';
+    var html = '';
+    for (var k = 0; k < slots.length; ++k) {
+      var s = slots[k] || {};
+      var ph = s.phase === 'decode' ? 'decode' : 'prefill';
+      var prompt = Number(s.prompt_tokens) || 0;
+      var total = Number(s.prefill_total) || 0;
+      var done = Number(s.prefill_done) || 0;
+      var gen = Number(s.generated_tokens) || 0;
+      var pf = Number(s.prefill_tok_s) || 0;
+      var df = Number(s.decode_tok_s) || 0;
+      var ctx = Number(s.context_tokens) || (prompt + gen);
+      var prog;
+      if (ph === 'prefill') {
+        if (total > 0) {
+          prog = int(done) + ' / ' + int(total) + ' (' +
+            Math.round(clamp(done / total * 100, 0, 100)) + '%)';
+        } else {
+          prog = '<span class="dim">准备中</span>';
+        }
+      } else if (total === 0 && prompt > 0) {
+        prog = '<span class="dim">全部命中前缀缓存</span>';
+      } else if (total > 0 && prompt > total) {
+        prog = int(total) + ' <span class="dim">· 缓存 ' + int(prompt - total) + '</span>';
+      } else {
+        prog = int(total);
+      }
+      var pfHtml = pf > 0 ? '<span class="speed">' + num(pf, 0) + '</span>'
+        : ((ph === 'decode' && prompt > 0 && total === 0) ? '<span class="dim">缓存命中</span>'
+                                                            : '<span class="dim">—</span>');
+      var dfHtml = (ph === 'decode' && df > 0) ? '<span class="speed">' + num(df, 1) + '</span>'
+        : (ph === 'decode' && gen <= 1 ? '<span class="dim">等待下一 token</span>'
+                                       : '<span class="dim">—</span>');
+      html += '<tr>' +
+        '<td class="idx">' + (k + 1) + '</td>' +
+        '<td><span class="pbadge ' + (ph === 'decode' ? 'dec' : 'pre') + '">' +
+          (ph === 'decode' ? 'DECODE' : 'PREFILL') + '</span></td>' +
+        '<td class="num">' + int(prompt) + '</td>' +
+        '<td>' + prog + '</td>' +
+        '<td class="num">' + pfHtml + '</td>' +
+        '<td class="num">' + int(gen) + '</td>' +
+        '<td class="num">' + dfHtml + '</td>' +
+        '<td class="num">' + int(ctx) + '</td>' +
+      '</tr>';
+    }
+    body.innerHTML = html;
   }
 
   function apply(d) {
@@ -560,6 +710,13 @@
       setChip('chip-prefill', '离线', '');
       setChip('chip-decode', '离线', '');
       setChip('chip-ctx', '离线', '');
+      setChip('chip-conc', '离线', '');
+      setText('v-conc', '—');
+      setText('u-conc', '');
+      setHTML('s-conc', '等待服务器…');
+      var _sb = $('slot-body'); if (_sb) _sb.innerHTML = '';
+      var _st = $('slot-table'); if (_st) _st.style.display = 'none';
+      var _se = $('slot-empty'); if (_se) _se.style.display = '';
     }
     redraw();
   }
@@ -576,6 +733,33 @@
     var gen = active ? 128 + (t % 40) : 214;
     var prompt = 18422;
     var ctx = prompt + gen;
+    var slots = [];
+    if (active) {
+      var nSlots = 1 + (t % 4);
+      for (var si = 0; si < nSlots; ++si) {
+        var isPre = (si === nSlots - 1) && ((t % 3) === 0);
+        var ptok = 4200 + si * 2100;
+        var tot = Math.max(0, ptok - (si === 0 ? 1024 : 0));
+        if (isPre) {
+          var done2 = Math.round(tot * (0.2 + 0.6 * ((t % 7) / 6)));
+          var pms2 = 60 + done2 / 6.6;
+          slots.push({ slot: si + 1, phase: 'prefill', prompt_tokens: ptok, cached_tokens: ptok - tot,
+            prefill_total: tot, prefill_done: done2, prefill_ms: pms2,
+            prefill_tok_s: done2 >= 16 ? done2 / pms2 * 1000 : 0, generated_tokens: 0,
+            context_tokens: ptok, ttft_ms: 0, decode_ms: 0, decode_tok_s: 0, elapsed_ms: pms2 });
+        } else {
+          var gen2 = 40 + si * 10 + (t % 9);
+          var decms = 480 + si * 140;
+          slots.push({ slot: si + 1, phase: 'decode', prompt_tokens: ptok, cached_tokens: ptok - tot,
+            prefill_total: tot, prefill_done: tot, prefill_ms: tot / 6.8,
+            prefill_tok_s: 6800 + si * 90, generated_tokens: gen2, context_tokens: ptok + gen2,
+            ttft_ms: tot / 6.8 + 20, decode_ms: decms,
+            decode_tok_s: (gen2 - 1) / decms * 1000, elapsed_ms: tot / 6.8 + decms });
+        }
+      }
+    }
+    var decodeN = 0, prefillN = 0;
+    slots.forEach(function (s) { if (s.phase === 'decode') decodeN++; else prefillN++; });
     return {
       ts: Date.now() / 1000, refresh_ms: 1000, online: true,
       model: 'Qwen4-35B-A3B-EXL3-16GB', gpu: 'gfx1201',
@@ -587,7 +771,11 @@
       dgpu_gfxclk_mhz: 2850, dgpu_memclk_mhz: 2505,
       has_igpu: true, cpu_power_w: cpu, igpu_power_w: igpu, cpu_soc_power_w: 16,
       cpu_temp_c: 52, cpu_soc_temp_c: 49,
-      phase: active ? 'decode' : 'idle', active_requests: active ? 1 : 0,
+      phase: active ? (prefillN > 0 ? 'prefill' : 'decode') : 'idle',
+      active_requests: slots.length,
+      concurrency_mode: 'continuous', max_concurrent: 4,
+      active_slots: slots.length, decode_slots: decodeN, prefill_slots: prefillN,
+      queued_requests: (t % 9 === 0) ? 1 : 0, slots: slots,
       prompt_tokens: prompt, prefilled_tokens: prompt, prefill_total: prompt, prefill_done: prompt,
       prefill_ms: 5860.0, prefill_tok_s: prompt / 5.86, cached_tokens: 0,
       generated_tokens: gen, ctx_tokens: ctx, ctx_capacity: 1048576, ctx_pct: ctx / 1048576 * 100,
@@ -600,6 +788,7 @@
   }
   function seedDemo() {
     for (var i = 0; i < 70; i++) {
+      HIST.conc.push(Math.max(0, Math.round(1.8 + 1.4 * Math.sin(i / 6))));
       HIST.prefill.push(2800 + Math.sin(i / 8) * 260 + Math.random() * 180);
       HIST.decode.push(295 + 45 * Math.sin(i / 5) + Math.random() * 14);
       HIST.dgpu.push(240 + 55 * Math.sin(i / 6) + Math.random() * 10);

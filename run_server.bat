@@ -42,7 +42,8 @@ if not exist "%MODEL%\tokenizer.json" goto MISSING
   --effort high ^
   --kvmem ^
   --kv-int8 ^
-  --open-stats
+  --open-stats ^
+  --continuous-batch 4
 
 echo.
 echo [server exited] code = %ERRORLEVEL%

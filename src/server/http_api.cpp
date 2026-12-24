@@ -1714,6 +1714,10 @@ struct HttpApiServer::GenerationQueue {
     std::mutex mu;
     std::condition_variable_any ready;
     std::deque<std::shared_ptr<GenerationJob>> pending;
+    size_t pending_count() {
+        std::lock_guard guard(mu);
+        return pending.size();
+    }
     std::jthread worker;
 
     explicit GenerationQueue(HttpApiServer& server)
@@ -2143,6 +2147,36 @@ std::string HttpApiServer::build_stats_json() {
     const ApiTelemetry tel = telemetry();
     const EngineMetrics snap = engine_metrics();
     const HwTelemetry hw = read_hw_telemetry();
+    const Qwen4DecodeEngine::ConcurrencyLiveInfo ci = engine_.concurrency_live_info();
+    const bool continuous = (generation_queue_ != nullptr);
+    const int max_conc = continuous ? std::max(1, engine_.config().max_decode_batch) : 1;
+    const size_t queued_req = continuous ? generation_queue_->pending_count() : 0;
+    std::vector<Qwen4DecodeEngine::ConcurrentSlotLive> slots = ci.slots;
+    if (!continuous && slots.empty() && v.active_requests > 0) {
+        // Single-request (non-continuous) mode: expose the in-flight request as
+        // the one slot so the same concurrency panel works in both modes.
+        Qwen4DecodeEngine::ConcurrentSlotLive s;
+        s.id = 0;
+        s.state = (v.phase == 1) ? 1 : 0;
+        s.prompt_tokens = v.prompt_tokens;
+        s.prefill_total = v.prefill_total;
+        s.prefill_done = v.prefill_done;
+        s.generated_tokens = v.generated_tokens;
+        s.context_tokens = v.prompt_tokens + v.generated_tokens;
+        s.prefill_ms = v.prefill_ms;
+        s.prefill_tok_s = v.prefill_tok_s;
+        s.ttft_ms = v.ttft_ms;
+        s.decode_ms = v.decode_ms;
+        s.decode_tok_s = v.decode_tok_s;
+        s.elapsed_ms = v.total_ms;
+        slots.push_back(s);
+    }
+    int decode_slots = 0, prefill_slots = 0;
+    for (const auto& s : slots) {
+        if (s.state == 1) ++decode_slots;
+        else ++prefill_slots;
+    }
+    const int active_slots = static_cast<int>(slots.size());
     size_t free_b = 0, total_b = 0;
     (void)hipMemGetInfo(&free_b, &total_b);
     const double total_gib = static_cast<double>(total_b) / 1073741824.0;
@@ -2226,8 +2260,37 @@ std::string HttpApiServer::build_stats_json() {
       << "\"spec_accept_pct\":" << spec_pct << ","
       << "\"kv_pages_used\":" << snap.prefix.kv_pages_used << ","
       << "\"kv_pages_total\":" << snap.prefix.kv_pages_total << ","
-      << "\"last_finished_unix_ms\":" << v.last_finished_unix_ms
-      << "}";
+      << "\"last_finished_unix_ms\":" << v.last_finished_unix_ms << ","
+      << "\"concurrency_mode\":\"" << (continuous ? "continuous" : "single") << "\","
+      << "\"max_concurrent\":" << max_conc << ","
+      << "\"active_slots\":" << active_slots << ","
+      << "\"decode_slots\":" << decode_slots << ","
+      << "\"prefill_slots\":" << prefill_slots << ","
+      << "\"queued_requests\":" << queued_req << ","
+      << "\"slots\":[";
+    for (size_t i = 0; i < slots.size(); ++i) {
+        const auto& s = slots[i];
+        if (i) o << ",";
+        const uint64_t s_cached = s.prompt_tokens > s.prefill_total ? (s.prompt_tokens - s.prefill_total) : 0;
+        const uint64_t s_ctx = s.prompt_tokens + s.generated_tokens;
+        o << "{\"slot\":" << (i + 1)
+          << ",\"phase\":\"" << (s.state == 1 ? "decode" : "prefill") << "\""
+          << ",\"prompt_tokens\":" << s.prompt_tokens
+          << ",\"cached_tokens\":" << s_cached
+          << ",\"prefill_total\":" << s.prefill_total
+          << ",\"prefill_done\":" << s.prefill_done
+          << ",\"prefill_ms\":" << s.prefill_ms
+          << ",\"prefill_tok_s\":" << s.prefill_tok_s
+          << ",\"generated_tokens\":" << s.generated_tokens
+          << ",\"context_tokens\":" << s_ctx
+          << ",\"ttft_ms\":" << s.ttft_ms
+          << ",\"decode_ms\":" << s.decode_ms
+          << ",\"decode_tok_s\":" << s.decode_tok_s
+          << ",\"elapsed_ms\":" << s.elapsed_ms
+          << "}";
+    }
+    o << "]";
+    o << "}";
     return o.str();
 }
 
