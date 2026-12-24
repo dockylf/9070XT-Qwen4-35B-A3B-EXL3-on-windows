@@ -106,25 +106,34 @@
   .spark{margin-top:auto;padding-top:10px;position:relative;z-index:1}
   .spark canvas{display:block;width:100%;height:58px}
 
-  .card.wide{grid-column:1/-1;min-height:0}
-  .conc-top{display:flex;gap:20px;align-items:flex-start;flex-wrap:wrap;position:relative;z-index:1}
-  .conc-main{flex:0 0 290px;min-width:0}
-  .conc-main .sub{margin-top:10px;min-height:0}
-  .conc-side{flex:1 1 300px;min-width:230px;display:flex;flex-direction:column;justify-content:space-between;gap:6px}
-  .conc-side .spark{margin-top:0;padding-top:0}
-  .slot-wrap{margin-top:14px;overflow-x:auto;position:relative;z-index:1}
-  .slot-table{width:100%;border-collapse:collapse;font-size:12.5px;font-variant-numeric:tabular-nums;white-space:nowrap}
-  .slot-table th{text-align:left;font-weight:500;color:var(--dimmer);font-size:11px;letter-spacing:.06em;padding:0 10px 7px;border-bottom:1px solid var(--line)}
-  .slot-table th.num,.slot-table td.num{text-align:right}
-  .slot-table td{padding:8px 10px;border-bottom:1px solid rgba(148,163,184,.08);color:#cbd5e1}
-  .slot-table tbody tr:last-child td{border-bottom:0}
-  .slot-table .idx{color:var(--dim);font-weight:600}
-  .slot-table .speed{font-weight:650;color:#f1f5f9}
-  .slot-table .dim{color:var(--dimmer)}
+  .head-right{display:flex;align-items:center;gap:8px;min-width:0}
+  .seg{display:inline-flex;align-items:center;border:1px solid rgba(148,163,184,.22);border-radius:999px;padding:2px;background:rgba(148,163,184,.05)}
+  .seg[hidden]{display:none}
+  .seg button{appearance:none;border:0;background:transparent;color:var(--dim);font:inherit;font-size:11px;line-height:1;
+    padding:4px 9px;border-radius:999px;cursor:pointer;white-space:nowrap;transition:background .15s,color .15s}
+  .seg button:hover{color:#e2e8f0}
+  .seg button.on{background:rgba(148,163,184,.22);color:#fff;font-weight:600}
+
+  .lanes{margin-top:2px;position:relative;z-index:1}
+  .lanes[hidden],.agg[hidden]{display:none}
   .pbadge{display:inline-block;font-size:10.5px;line-height:1;padding:4px 7px;border-radius:999px;letter-spacing:.06em;font-weight:600}
   .pbadge.pre{color:#7dd3fc;background:rgba(56,189,248,.12);border:1px solid rgba(56,189,248,.35)}
   .pbadge.dec{color:#c4b5fd;background:rgba(167,139,250,.12);border:1px solid rgba(167,139,250,.35)}
-  .slot-empty{padding:12px 10px 2px;color:var(--dimmer);font-size:12.5px;text-align:center}
+  .lane-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+  .lane-cell{border:1px solid rgba(148,163,184,.16);background:rgba(148,163,184,.05);border-radius:10px;padding:7px 9px 6px;min-width:0}
+  .lane-cell.live{border-color:rgba(148,163,184,.32);background:rgba(148,163,184,.08)}
+  .lane-top{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:4px}
+  .lane-id{font-size:11px;color:var(--dim);letter-spacing:.04em;font-weight:600}
+  .lane-cell .pbadge{font-size:9.5px;padding:3px 6px}
+  .lane-cell.off .pbadge{opacity:.6}
+  .lane-val{display:flex;align-items:baseline;gap:4px;font-variant-numeric:tabular-nums;line-height:1.15;min-height:23px}
+  .lane-val b{font-size:20px;font-weight:650;color:#f1f5f9;letter-spacing:-.01em}
+  .lane-val i{font-style:normal;font-size:10.5px;color:var(--dimmer)}
+  .lane-cell.off .lane-val b{font-size:12.5px;font-weight:500;color:var(--dim)}
+  .lane-bar{height:4px;border-radius:999px;background:rgba(148,163,184,.12);overflow:hidden;margin-top:5px}
+  .lane-bar i{display:block;height:100%;width:0;border-radius:999px;background:linear-gradient(90deg,var(--acc2),var(--acc));transition:width .4s ease}
+  .lane-cell.off .lane-bar i{opacity:.45}
+  .lane-meta{margin-top:4px;font-size:10.5px;line-height:1.45;color:var(--dimmer);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums}
 
   .foot{margin-top:18px;padding-top:12px;border-top:1px solid var(--line);font-size:11.5px;color:var(--dimmer);
     display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;line-height:1.6}
@@ -156,63 +165,43 @@
 
   <main class="grid" id="grid">
 
-    <!-- 0. Concurrency / per-slot speeds -->
-    <section class="card wide" data-src="server" style="--acc:#2dd4bf;--acc2:#14b8a6;--glow:rgba(45,212,191,.18)">
-      <div class="card-head">
-        <div class="card-title">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 3 7.5 12 12l9-4.5L12 3z"/><path d="M3 12l9 4.5 9-4.5"/><path d="M3 16.5 12 21l9-4.5"/></svg>
-          <span>并发请求 · 每路速度</span>
-        </div>
-        <span class="chip" id="chip-conc">空闲</span>
-      </div>
-      <div class="conc-top">
-        <div class="conc-main">
-          <div class="big"><span class="value" id="v-conc">0</span><span class="unit" id="u-conc">/ 1 槽</span></div>
-          <div class="sub" id="s-conc">当前没有活动请求</div>
-        </div>
-        <div class="conc-side">
-          <div class="spark"><canvas id="c-conc"></canvas></div>
-          <div class="bar-label"><span>活动并发数（最近 120 秒）</span><span class="legend"><i style="background:#2dd4bf"></i>活动并发</span></div>
-        </div>
-      </div>
-      <div class="slot-wrap">
-        <table class="slot-table" id="slot-table">
-          <thead><tr>
-            <th>#</th><th>状态</th><th class="num">提示 tok</th><th>预填进度</th>
-            <th class="num">Prefill tok/s</th><th class="num">已生成 tok</th>
-            <th class="num">Decode tok/s</th><th class="num">上下文 tok</th>
-          </tr></thead>
-          <tbody id="slot-body"></tbody>
-        </table>
-        <div class="slot-empty" id="slot-empty">当前没有活动请求 · 开启 --continuous-batch 后，多路并发时这里逐路显示 prefill / decode 速度</div>
-      </div>
-    </section>
-
-    <!-- 1. Prefill speed -->
+    <!-- 1. Prefill speed (aggregate / per-lane when concurrent) -->
     <section class="card" data-src="server" style="--acc:#38bdf8;--acc2:#0ea5e9;--glow:rgba(56,189,248,.20)">
       <div class="card-head">
         <div class="card-title">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4.5 13.5H11L10 22l9-12h-6.5z"/></svg>
           <span>PREFILL 速度</span>
         </div>
-        <span class="chip" id="chip-prefill">空闲</span>
+        <div class="head-right">
+          <div class="seg" id="seg-prefill" hidden><button type="button" data-v="agg" class="on">聚合</button><button type="button" data-v="lanes">每路</button></div>
+          <span class="chip" id="chip-prefill">空闲</span>
+        </div>
       </div>
-      <div class="big"><span class="value" id="v-prefill">—</span><span class="unit">tok/s</span></div>
-      <div class="sub" id="s-prefill">等待请求…</div>
+      <div class="agg" id="agg-prefill">
+        <div class="big"><span class="value" id="v-prefill">—</span><span class="unit">tok/s</span></div>
+        <div class="sub" id="s-prefill">等待请求…</div>
+      </div>
+      <div class="lanes" id="lanes-prefill" hidden></div>
       <div class="spark"><canvas id="c-prefill"></canvas></div>
     </section>
 
-    <!-- 2. Decode speed -->
+    <!-- 2. Decode speed (aggregate / per-lane when concurrent) -->
     <section class="card" data-src="server" style="--acc:#a78bfa;--acc2:#8b5cf6;--glow:rgba(167,139,250,.20)">
       <div class="card-head">
         <div class="card-title">
           <svg viewBox="0 0 24 24" fill="currentColor"><path d="M6 4.2v15.6a.8.8 0 0 0 1.22.68l12.4-7.8a.8.8 0 0 0 0-1.36L7.22 3.52A.8.8 0 0 0 6 4.2z"/></svg>
           <span>DECODE 速度</span>
         </div>
-        <span class="chip" id="chip-decode">空闲</span>
+        <div class="head-right">
+          <div class="seg" id="seg-decode" hidden><button type="button" data-v="agg" class="on">聚合</button><button type="button" data-v="lanes">每路</button></div>
+          <span class="chip" id="chip-decode">空闲</span>
+        </div>
       </div>
-      <div class="big"><span class="value" id="v-decode">—</span><span class="unit">tok/s</span></div>
-      <div class="sub" id="s-decode">等待请求…</div>
+      <div class="agg" id="agg-decode">
+        <div class="big"><span class="value" id="v-decode">—</span><span class="unit">tok/s</span></div>
+        <div class="sub" id="s-decode">等待请求…</div>
+      </div>
+      <div class="lanes" id="lanes-decode" hidden></div>
       <div class="spark"><canvas id="c-decode"></canvas></div>
     </section>
 
@@ -309,15 +298,22 @@
 
   var MAX_POINTS = 120;
   var HIST = {
-    prefill: [], decode: [], conc: [],
+    prefill: [], decode: [],
     dgpu: [], cpu: [], igpu: [],
     ram: [], vram: [], ctx: []
   };
   var COLORS = {
-    prefill: '#38bdf8', decode: '#a78bfa', conc: '#2dd4bf',
+    prefill: '#38bdf8', decode: '#a78bfa',
     dgpu: '#fb7185', cpu: '#f59e0b', igpu: '#38bdf8',
     ram: '#34d399', vram: '#fbbf24', ctx: '#f472b6'
   };
+  var laneMode = 'agg';
+  try {
+    var qm = new URLSearchParams(location.search).get('lanemode');
+    laneMode = qm || localStorage.getItem('q4lanemode') || 'agg';
+  } catch (e) {}
+  if (laneMode !== 'lanes') laneMode = 'agg';
+  var lastEngineData = null;
   var DEMO = location.protocol === 'file:' || new URLSearchParams(location.search).has('demo');
   var KEY = (function () {
     try {
@@ -435,7 +431,6 @@
   }
 
   function redraw() {
-    drawSpark('c-conc', [{ data: HIST.conc, color: COLORS.conc, fill: true }]);
     drawSpark('c-prefill', [{ data: HIST.prefill, color: COLORS.prefill, fill: true }]);
     drawSpark('c-decode', [{ data: HIST.decode, color: COLORS.decode, fill: true }]);
     drawSpark('c-power', [
@@ -497,9 +492,272 @@
     }
   }
 
+  function buildLaneGrid(slots, kind) {
+    var rows = [];
+    var maxV = 0;
+    for (var i = 0; i < slots.length; ++i) {
+      var s = slots[i] || {};
+      var ph = s.phase === 'decode' ? 'decode' : 'prefill';
+      var activeHere = (kind === 'prefill') ? (ph === 'prefill') : (ph === 'decode');
+      var v = Number(kind === 'prefill' ? s.prefill_tok_s : s.decode_tok_s) || 0;
+      var prompt = Number(s.prompt_tokens) || 0;
+      var total = Number(s.prefill_total) || 0;
+      var done = Number(s.prefill_done) || 0;
+      var gen = Number(s.generated_tokens) || 0;
+      var ctx = Number(s.context_tokens) || (prompt + gen);
+      var showSpeed = kind === 'prefill'
+        ? (v > 0 && (activeHere || total > 0))
+        : (activeHere && v > 0);
+      if (showSpeed && v > maxV) maxV = v;
+      rows.push({ slot: Number(s.slot) || (i + 1), ph: ph, activeHere: activeHere, v: v,
+        showSpeed: showSpeed, prompt: prompt, total: total, done: done, gen: gen, ctx: ctx });
+    }
+    var html = '<div class="lane-grid">';
+    for (var k = 0; k < rows.length; ++k) {
+      var r = rows[k];
+      var valHtml, meta;
+      if (kind === 'prefill') {
+        if (r.showSpeed) valHtml = '<b>' + num(r.v, 0) + '</b><i>tok/s</i>';
+        else if (r.activeHere) valHtml = '<b>' + (r.total > 0 ? '计算中' : '准备中') + '</b>';
+        else if (r.prompt > 0 && r.total === 0) valHtml = '<b>缓存命中</b>';
+        else valHtml = '<b>—</b>';
+        if (r.activeHere) {
+          if (r.total > 0) {
+            var pct = Math.round(clamp(r.done / r.total * 100, 0, 100));
+            meta = '预填 ' + int(r.done) + '/' + int(r.total) + ' (' + pct + '%) · 提示 ' + int(r.prompt);
+          } else if (r.prompt > 0) {
+            meta = '提示 ' + int(r.prompt) + ' tok · 前缀缓存命中';
+          } else {
+            meta = '准备预填充…';
+          }
+        } else {
+          if (r.total > 0) meta = '已预填 ' + int(r.total) + ' tok · 提示 ' + int(r.prompt);
+          else if (r.prompt > 0) meta = '提示 ' + int(r.prompt) + ' tok · 全部缓存命中';
+          else meta = '—';
+        }
+      } else {
+        if (r.showSpeed) valHtml = '<b>' + num(r.v, 1) + '</b><i>tok/s</i>';
+        else if (r.activeHere) valHtml = '<b>' + (r.gen <= 1 ? '等待下一 token' : '—') + '</b>';
+        else valHtml = '<b>等待首 token</b>';
+        if (r.activeHere) {
+          meta = '已生成 ' + int(r.gen) + ' tok · 上下文 ' + int(r.ctx);
+        } else if (r.total > 0) {
+          meta = '预填中 ' + Math.round(clamp(r.done / r.total * 100, 0, 100)) + '% · ' + int(r.done) + '/' + int(r.total);
+        } else if (r.prompt > 0) {
+          meta = '前缀缓存命中 · 等待首 token';
+        } else {
+          meta = '准备中';
+        }
+      }
+      var barPct = (maxV > 0 && r.showSpeed) ? clamp(r.v / maxV * 100, 0, 100) : 0;
+      html += '<div class="lane-cell' + (r.activeHere ? ' live' : '') + (r.showSpeed ? '' : ' off') + '">' +
+        '<div class="lane-top"><span class="lane-id">路 ' + r.slot + '</span>' +
+        '<span class="pbadge ' + (r.ph === 'decode' ? 'dec' : 'pre') + '">' + (r.ph === 'decode' ? 'DECODE' : 'PREFILL') + '</span></div>' +
+        '<div class="lane-val">' + valHtml + '</div>' +
+        '<div class="lane-bar"><i style="width:' + barPct.toFixed(1) + '%"></i></div>' +
+        '<div class="lane-meta">' + meta + '</div>' +
+      '</div>';
+    }
+    return html + '</div>';
+  }
+
+  function renderPrefill(d) {
+    var slots = Array.isArray(d.slots) ? d.slots : [];
+    var multi = slots.length > 1;
+    var queued = Number(d.queued_requests) || 0;
+    var maxC = Number(d.max_concurrent) || 1;
+    var active = (Number(d.active_requests) || 0) > 0;
+    var phase = d.phase || 'idle';
+    var seg = $('seg-prefill'); if (seg) seg.hidden = !multi;
+    var agg = $('agg-prefill'), lanes = $('lanes-prefill');
+    var showLanes = multi && laneMode === 'lanes';
+    if (agg) agg.hidden = showLanes;
+    if (lanes) lanes.hidden = !showLanes;
+
+    if (!multi) {
+      /* ---- single request: original single-speed view ---- */
+      var pf = Number(d.prefill_tok_s) || 0;
+      var total = Number(d.prefill_total) || 0;
+      var done = Number(d.prefill_done) || 0;
+      var prompt = Number(d.prompt_tokens) || 0;
+      var cached = Number(d.cached_tokens) || 0;
+      var pms = Number(d.prefill_ms) || 0;
+
+      if (active && phase === 'prefill') {
+        if (total > 0) {
+          var pct = clamp(done / total * 100, 0, 100);
+          setText('v-prefill', pf > 0 ? num(pf, 0) : '—');
+          if (pf > 0) push('prefill', pf);
+          setChip('chip-prefill', 'PREFILL 中 · ' + pct.toFixed(0) + '%', 'live');
+          setHTML('s-prefill',
+            '已预填 <b>' + int(done) + '</b> / ' + int(total) + ' tok · 用时 <b>' + num(pms, 0) + '</b> ms<br>' +
+            '提示总长 <b>' + int(prompt) + '</b> tok' +
+            (cached > 0 ? ' · 前缀缓存命中 <b>' + int(cached) + '</b> tok' : ''));
+        } else {
+          setText('v-prefill', '—');
+          setChip('chip-prefill', 'PREFILL 中', 'live');
+          setHTML('s-prefill', '正在准备预填充 <b>' + int(prompt) + '</b> tok…');
+        }
+      } else if (prompt > 0 && total === 0) {
+        setText('v-prefill', '—');
+        setChip('chip-prefill', '前缀缓存命中', '');
+        setHTML('s-prefill',
+          '提示 <b>' + int(prompt) + '</b> tok 全部命中前缀缓存，无需预填<br>' +
+          'TTFT <b>' + num(d.ttft_ms, 1) + '</b> ms' +
+          (phase === 'decode' && active ? ' · 正在 decode' : ''));
+      } else if (total > 0) {
+        setText('v-prefill', pf > 0 ? num(pf, 0) : '—');
+        if (pf > 0) push('prefill', pf);
+        setChip('chip-prefill', active ? '本请求已预填' : '最近一次', '');
+        setHTML('s-prefill',
+          '预填 <b>' + int(done) + '</b> tok · 用时 <b>' + num(pms, 0) + '</b> ms' +
+          (pf > 0 ? ' · <b>' + num(pf, 0) + '</b> tok/s' : '') + '<br>' +
+          '提示 <b>' + int(prompt) + '</b> tok' +
+          (cached > 0 ? ' · 缓存命中 <b>' + int(cached) + '</b> tok' : '') +
+          ' · TTFT ' + num(d.ttft_ms, 1) + ' ms');
+      } else {
+        setText('v-prefill', '—');
+        setChip('chip-prefill', active ? '等待开始' : '空闲', '');
+        setHTML('s-prefill', '等待请求…');
+      }
+      return;
+    }
+
+    /* ---- concurrent: aggregate or per-lane ---- */
+    var preLanes = [], decCount = 0, preDoneSum = 0, preTotSum = 0;
+    for (var i = 0; i < slots.length; ++i) {
+      var s = slots[i] || {};
+      if (s.phase === 'prefill') {
+        preLanes.push(s);
+        preDoneSum += Number(s.prefill_done) || 0;
+        preTotSum += Number(s.prefill_total) || 0;
+      } else decCount++;
+    }
+    var pfSum = 0;
+    for (var j = 0; j < preLanes.length; ++j) pfSum += Number(preLanes[j].prefill_tok_s) || 0;
+    if (pfSum > 0) push('prefill', pfSum);
+
+    var counts = 'PREFILL <b>' + preLanes.length + '</b> 路 · DECODE <b>' + decCount + '</b> 路 · 排队 <b>' +
+      queued + '</b> · 并发上限 <b>' + maxC + '</b>';
+    if (preLanes.length > 0) setChip('chip-prefill', 'PREFILL 中 · ' + preLanes.length + ' 路', 'live');
+    else setChip('chip-prefill', '等待新请求 · ' + decCount + ' 路 DECODE', '');
+
+    if (showLanes) {
+      if (lanes) lanes.innerHTML = buildLaneGrid(slots, 'prefill');
+      return;
+    }
+    if (preLanes.length > 0) {
+      setText('v-prefill', pfSum > 0 ? num(pfSum, 0) : '—');
+      var line = counts;
+      if (preLanes.length === 1) {
+        var s0 = preLanes[0];
+        var tot0 = Number(s0.prefill_total) || 0;
+        var done0 = Number(s0.prefill_done) || 0;
+        var pms0 = Number(s0.prefill_ms) || 0;
+        var pr0 = Number(s0.prompt_tokens) || 0;
+        var cached0 = Number(s0.cached_tokens) || 0;
+        if (tot0 > 0) {
+          line += '<br>预填 <b>' + int(done0) + '</b> / ' + int(tot0) + ' tok · 用时 <b>' + num(pms0, 0) +
+            '</b> ms · 提示 <b>' + int(pr0) + '</b> tok' +
+            (cached0 > 0 ? ' · 缓存命中 <b>' + int(cached0) + '</b> tok' : '');
+        } else {
+          line += '<br>提示 <b>' + int(pr0) + '</b> tok · 准备预填充…';
+        }
+      } else {
+        line += '<br>合计预填 <b>' + int(preDoneSum) + '</b> / ' + int(preTotSum) + ' tok';
+      }
+      setHTML('s-prefill', line);
+    } else {
+      setText('v-prefill', '—');
+      setHTML('s-prefill', '当前无请求在预填<br>' + counts);
+    }
+  }
+
+  function renderDecode(d) {
+    var slots = Array.isArray(d.slots) ? d.slots : [];
+    var multi = slots.length > 1;
+    var queued = Number(d.queued_requests) || 0;
+    var maxC = Number(d.max_concurrent) || 1;
+    var active = (Number(d.active_requests) || 0) > 0;
+    var phase = d.phase || 'idle';
+    var seg = $('seg-decode'); if (seg) seg.hidden = !multi;
+    var agg = $('agg-decode'), lanes = $('lanes-decode');
+    var showLanes = multi && laneMode === 'lanes';
+    if (agg) agg.hidden = showLanes;
+    if (lanes) lanes.hidden = !showLanes;
+
+    if (!multi) {
+      /* ---- single request: original single-speed view ---- */
+      var df = Number(d.decode_tok_s) || 0;
+      var gen = Number(d.generated_tokens) || 0;
+      if (df > 0 || phase === 'decode') push('decode', df);
+      setText('v-decode', df > 0 ? num(df, 1) : '—');
+      if (active && phase === 'decode') setChip('chip-decode', 'DECODE 中', 'live');
+      else if (active) setChip('chip-decode', phase === 'prefill' ? '等待首 token' : '处理中', '');
+      else setChip('chip-decode', (Number(d.requests_total) || 0) > 0 ? '最近一次' : '空闲', '');
+      if ((Number(d.requests_total) || 0) > 0 || active) {
+        setHTML('s-decode',
+          '已生成 <b>' + int(gen) + '</b> tok · decode <b>' + num(d.decode_ms, 0) + '</b> ms<br>' +
+          '投机接受 <b>' + ((Number(d.spec_drafted) || 0) > 0 ? num(d.spec_accept_pct, 1) + '%' : '—') +
+          '</b> · 全局均速 <b>' + num(d.avg_decode_tok_s, 1) + '</b> tok/s');
+      } else {
+        setHTML('s-decode', '等待请求…');
+      }
+      return;
+    }
+
+    /* ---- concurrent: aggregate or per-lane ---- */
+    var decLanes = [], preCount = 0, dfSum = 0, genSum = 0;
+    for (var i = 0; i < slots.length; ++i) {
+      var s = slots[i] || {};
+      if (s.phase === 'decode') {
+        decLanes.push(s);
+        dfSum += Number(s.decode_tok_s) || 0;
+        genSum += Number(s.generated_tokens) || 0;
+      } else preCount++;
+    }
+    if (dfSum > 0) push('decode', dfSum);
+
+    var counts = 'PREFILL <b>' + preCount + '</b> 路 · DECODE <b>' + decLanes.length + '</b> 路 · 排队 <b>' +
+      queued + '</b> · 并发上限 <b>' + maxC + '</b>';
+    if (decLanes.length > 0) setChip('chip-decode', 'DECODE 中 · ' + decLanes.length + ' 路', 'live');
+    else setChip('chip-decode', '等待首 token · ' + preCount + ' 路 PREFILL', '');
+
+    if (showLanes) {
+      if (lanes) lanes.innerHTML = buildLaneGrid(slots, 'decode');
+      return;
+    }
+    if (decLanes.length > 0) {
+      setText('v-decode', dfSum > 0 ? num(dfSum, 1) : '—');
+      setHTML('s-decode',
+        counts + '<br>合计 <b>' + num(dfSum, 1) + '</b> tok/s · 平均每路 <b>' +
+        num(dfSum / decLanes.length, 1) + '</b> tok/s · 已生成 <b>' + int(genSum) + '</b> tok');
+    } else {
+      setText('v-decode', '—');
+      setHTML('s-decode', '当前无请求在 decode（prefill 完成后开始生成）<br>' + counts);
+    }
+  }
+
+  function setLaneMode(m) {
+    laneMode = (m === 'lanes') ? 'lanes' : 'agg';
+    try { localStorage.setItem('q4lanemode', laneMode); } catch (e) {}
+    var segs = document.querySelectorAll('.seg');
+    for (var i = 0; i < segs.length; ++i) {
+      var bs = segs[i].querySelectorAll('button');
+      for (var j = 0; j < bs.length; ++j) {
+        bs[j].classList.toggle('on', bs[j].getAttribute('data-v') === laneMode);
+      }
+    }
+    if (lastEngineData) {
+      renderPrefill(lastEngineData);
+      renderDecode(lastEngineData);
+    }
+  }
+
   function applyEngine(d) {
     var active = (Number(d.active_requests) || 0) > 0;
     var phase = d.phase || 'idle';
+    lastEngineData = d;
 
     /* ---- VRAM ---- */
     push('vram', d.vram_used_gib);
@@ -509,74 +767,15 @@
     setBar('bar-vram', d.vram_used_pct);
     setText('lbl-vram', num(d.vram_used_pct, 1) + '% · 总量 ' + num(d.vram_total_gib, 2) + ' GiB');
 
-    /* ---- Prefill speed (live progress from engine atomics) ---- */
-    var pf = Number(d.prefill_tok_s) || 0;
-    var total = Number(d.prefill_total) || 0;
-    var done = Number(d.prefill_done) || 0;
-    var prompt = Number(d.prompt_tokens) || 0;
-    var cached = Number(d.cached_tokens) || 0;
-    var pms = Number(d.prefill_ms) || 0;
-
-    if (active && phase === 'prefill') {
-      if (total > 0) {
-        var pct = clamp(done / total * 100, 0, 100);
-        setText('v-prefill', pf > 0 ? num(pf, 0) : '—');
-        if (pf > 0) push('prefill', pf);
-        setChip('chip-prefill', 'PREFILL 中 · ' + pct.toFixed(0) + '%', 'live');
-        setHTML('s-prefill',
-          '已预填 <b>' + int(done) + '</b> / ' + int(total) + ' tok · 用时 <b>' + num(pms, 0) + '</b> ms<br>' +
-          '提示总长 <b>' + int(prompt) + '</b> tok' +
-          (cached > 0 ? ' · 前缀缓存命中 <b>' + int(cached) + '</b> tok' : ''));
-      } else {
-        setText('v-prefill', '—');
-        setChip('chip-prefill', 'PREFILL 中', 'live');
-        setHTML('s-prefill', '正在准备预填充 <b>' + int(prompt) + '</b> tok…');
-      }
-    } else if (prompt > 0 && total === 0) {
-      setText('v-prefill', '—');
-      setChip('chip-prefill', '前缀缓存命中', '');
-      setHTML('s-prefill',
-        '提示 <b>' + int(prompt) + '</b> tok 全部命中前缀缓存，无需预填<br>' +
-        'TTFT <b>' + num(d.ttft_ms, 1) + '</b> ms' +
-        (phase === 'decode' && active ? ' · 正在 decode' : ''));
-    } else if (total > 0) {
-      setText('v-prefill', pf > 0 ? num(pf, 0) : '—');
-      if (pf > 0) push('prefill', pf);
-      setChip('chip-prefill', active ? '本请求已预填' : '最近一次', '');
-      setHTML('s-prefill',
-        '预填 <b>' + int(done) + '</b> tok · 用时 <b>' + num(pms, 0) + '</b> ms' +
-        (pf > 0 ? ' · <b>' + num(pf, 0) + '</b> tok/s' : '') + '<br>' +
-        '提示 <b>' + int(prompt) + '</b> tok' +
-        (cached > 0 ? ' · 缓存命中 <b>' + int(cached) + '</b> tok' : '') +
-        ' · TTFT ' + num(d.ttft_ms, 1) + ' ms');
-    } else {
-      setText('v-prefill', '—');
-      setChip('chip-prefill', active ? '等待开始' : '空闲', '');
-      setHTML('s-prefill', '等待请求…');
-    }
-
-    /* ---- Decode speed ---- */
-    var df = Number(d.decode_tok_s) || 0;
-    var gen = Number(d.generated_tokens) || 0;
-    if (df > 0 || phase === 'decode') push('decode', df);
-    setText('v-decode', df > 0 ? num(df, 1) : '—');
-    if (active && phase === 'decode') setChip('chip-decode', 'DECODE 中', 'live');
-    else if (active) setChip('chip-decode', phase === 'prefill' ? '等待首 token' : '处理中', '');
-    else setChip('chip-decode', (Number(d.requests_total) || 0) > 0 ? '最近一次' : '空闲', '');
-    if ((Number(d.requests_total) || 0) > 0 || active) {
-      setHTML('s-decode',
-        '已生成 <b>' + int(gen) + '</b> tok · decode <b>' + num(d.decode_ms, 0) + '</b> ms<br>' +
-        '投机接受 <b>' + ((Number(d.spec_drafted) || 0) > 0 ? num(d.spec_accept_pct, 1) + '%' : '—') +
-        '</b> · 全局均速 <b>' + num(d.avg_decode_tok_s, 1) + '</b> tok/s');
-    } else {
-      setHTML('s-decode', '等待请求…');
-    }
-
-    applyConcurrency(d);
+    /* ---- Prefill / Decode cards (single vs concurrent) ---- */
+    renderPrefill(d);
+    renderDecode(d);
 
     /* ---- Context usage ---- */
     var cap = Number(d.ctx_capacity) || 0;
     var ctx = Number(d.ctx_tokens) || 0;
+    var prompt = Number(d.prompt_tokens) || 0;
+    var gen = Number(d.generated_tokens) || 0;
     push('ctx', ctx);
     setText('v-ctx', int(ctx));
     if (cap > 0) {
@@ -588,101 +787,6 @@
       setBar('bar-ctx', d.ctx_pct);
       setText('lbl-ctx', num(d.ctx_pct, 1) + '% · 上限 ' + int(cap) + ' tok');
     }
-  }
-
-  function applyConcurrency(d) {
-    var maxC = Number(d.max_concurrent) || 1;
-    var dec = Number(d.decode_slots) || 0;
-    var pre = Number(d.prefill_slots) || 0;
-    var queued = Number(d.queued_requests) || 0;
-    var continuous = d.concurrency_mode === 'continuous';
-    var slots = Array.isArray(d.slots) ? d.slots : [];
-    var active = slots.length;
-    push('conc', active);
-    setText('v-conc', String(active));
-    setText('u-conc', '/ ' + maxC + ' 槽');
-
-    var totalDec = 0, preRate = 0;
-    for (var i = 0; i < slots.length; ++i) {
-      var sl = slots[i];
-      if (sl.phase === 'decode') totalDec += Number(sl.decode_tok_s) || 0;
-      else preRate = Math.max(preRate, Number(sl.prefill_tok_s) || 0);
-    }
-    if (active > 0) {
-      var ct = [];
-      if (pre > 0) ct.push('PREFILL ×' + pre);
-      if (dec > 0) ct.push('DECODE ×' + dec);
-      setChip('chip-conc', ct.join(' · '), 'live');
-      var line = 'DECODE <b>' + dec + '</b> 路 · PREFILL <b>' + pre + '</b> 路 · 排队 <b>' + queued +
-        '</b> · 并发上限 <b>' + maxC + '</b>';
-      if (totalDec > 0) line += '<br>合计 decode <b>' + num(totalDec, 1) + '</b> tok/s';
-      if (preRate > 0) line += ' · 当前 prefill <b>' + num(preRate, 0) + '</b> tok/s';
-      setHTML('s-conc', line);
-    } else if (queued > 0) {
-      setChip('chip-conc', '排队 ' + queued, '');
-      setHTML('s-conc', '<b>' + queued + '</b> 个请求排队等待调度 · 并发上限 <b>' + maxC + '</b>');
-    } else {
-      setChip('chip-conc', continuous ? '空闲 · 上限 ' + maxC : '空闲', '');
-      setHTML('s-conc', continuous
-        ? '当前没有活动请求 · 多路并发已开启（上限 <b>' + maxC + '</b> 路）'
-        : '当前没有活动请求 · 单路模式');
-    }
-
-    var table = $('slot-table'), empty = $('slot-empty'), body = $('slot-body');
-    if (!body) return;
-    if (!slots.length) {
-      body.innerHTML = '';
-      if (table) table.style.display = 'none';
-      if (empty) empty.style.display = '';
-      return;
-    }
-    if (table) table.style.display = '';
-    if (empty) empty.style.display = 'none';
-    var html = '';
-    for (var k = 0; k < slots.length; ++k) {
-      var s = slots[k] || {};
-      var ph = s.phase === 'decode' ? 'decode' : 'prefill';
-      var prompt = Number(s.prompt_tokens) || 0;
-      var total = Number(s.prefill_total) || 0;
-      var done = Number(s.prefill_done) || 0;
-      var gen = Number(s.generated_tokens) || 0;
-      var pf = Number(s.prefill_tok_s) || 0;
-      var df = Number(s.decode_tok_s) || 0;
-      var ctx = Number(s.context_tokens) || (prompt + gen);
-      var prog;
-      if (ph === 'prefill') {
-        if (total > 0) {
-          prog = int(done) + ' / ' + int(total) + ' (' +
-            Math.round(clamp(done / total * 100, 0, 100)) + '%)';
-        } else {
-          prog = '<span class="dim">准备中</span>';
-        }
-      } else if (total === 0 && prompt > 0) {
-        prog = '<span class="dim">全部命中前缀缓存</span>';
-      } else if (total > 0 && prompt > total) {
-        prog = int(total) + ' <span class="dim">· 缓存 ' + int(prompt - total) + '</span>';
-      } else {
-        prog = int(total);
-      }
-      var pfHtml = pf > 0 ? '<span class="speed">' + num(pf, 0) + '</span>'
-        : ((ph === 'decode' && prompt > 0 && total === 0) ? '<span class="dim">缓存命中</span>'
-                                                            : '<span class="dim">—</span>');
-      var dfHtml = (ph === 'decode' && df > 0) ? '<span class="speed">' + num(df, 1) + '</span>'
-        : (ph === 'decode' && gen <= 1 ? '<span class="dim">等待下一 token</span>'
-                                       : '<span class="dim">—</span>');
-      html += '<tr>' +
-        '<td class="idx">' + (k + 1) + '</td>' +
-        '<td><span class="pbadge ' + (ph === 'decode' ? 'dec' : 'pre') + '">' +
-          (ph === 'decode' ? 'DECODE' : 'PREFILL') + '</span></td>' +
-        '<td class="num">' + int(prompt) + '</td>' +
-        '<td>' + prog + '</td>' +
-        '<td class="num">' + pfHtml + '</td>' +
-        '<td class="num">' + int(gen) + '</td>' +
-        '<td class="num">' + dfHtml + '</td>' +
-        '<td class="num">' + int(ctx) + '</td>' +
-      '</tr>';
-    }
-    body.innerHTML = html;
   }
 
   function apply(d) {
@@ -710,13 +814,12 @@
       setChip('chip-prefill', '离线', '');
       setChip('chip-decode', '离线', '');
       setChip('chip-ctx', '离线', '');
-      setChip('chip-conc', '离线', '');
-      setText('v-conc', '—');
-      setText('u-conc', '');
-      setHTML('s-conc', '等待服务器…');
-      var _sb = $('slot-body'); if (_sb) _sb.innerHTML = '';
-      var _st = $('slot-table'); if (_st) _st.style.display = 'none';
-      var _se = $('slot-empty'); if (_se) _se.style.display = '';
+      var _sp = $('seg-prefill'); if (_sp) _sp.hidden = true;
+      var _sd = $('seg-decode'); if (_sd) _sd.hidden = true;
+      var _ap = $('agg-prefill'); if (_ap) _ap.hidden = false;
+      var _ad = $('agg-decode'); if (_ad) _ad.hidden = false;
+      var _lp = $('lanes-prefill'); if (_lp) { _lp.hidden = true; _lp.innerHTML = ''; }
+      var _ld = $('lanes-decode'); if (_ld) { _ld.hidden = true; _ld.innerHTML = ''; }
     }
     redraw();
   }
@@ -788,7 +891,6 @@
   }
   function seedDemo() {
     for (var i = 0; i < 70; i++) {
-      HIST.conc.push(Math.max(0, Math.round(1.8 + 1.4 * Math.sin(i / 6))));
       HIST.prefill.push(2800 + Math.sin(i / 8) * 260 + Math.random() * 180);
       HIST.decode.push(295 + 45 * Math.sin(i / 5) + Math.random() * 14);
       HIST.dgpu.push(240 + 55 * Math.sin(i / 6) + Math.random() * 10);
@@ -839,6 +941,13 @@
   $('keyinput').addEventListener('keydown', function (ev) {
     if (ev.key === 'Enter') $('keybtn').click();
   });
+  var segBtns = document.querySelectorAll('.seg button');
+  for (var sbi = 0; sbi < segBtns.length; ++sbi) {
+    segBtns[sbi].addEventListener('click', function () {
+      setLaneMode(this.getAttribute('data-v'));
+    });
+  }
+  setLaneMode(laneMode);
   window.addEventListener('resize', redraw);
 
   if (DEMO) seedDemo();
